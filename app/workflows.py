@@ -9,14 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.integrity import Goal, Intent, constraint_failure, dependencies, digest
 from app.incident_mcp import ObservationUnavailable, observe_incident
-from app.runtime import authorize, authorize_reviewer, connect
+from app.runtime import Principal, authorize, authorize_reviewer, connect
 from app.semantic import inference_slot, signals
 
 router = APIRouter(prefix="/v2/workflows", tags=["Verified workflows"])
-operator = [Depends(authorize)]
-reviewer = [Depends(authorize_reviewer)]
-OperatorActor = Annotated[str, Depends(authorize)]
-ReviewerActor = Annotated[str, Depends(authorize_reviewer)]
+OperatorActor = Annotated[Principal, Depends(authorize)]
+ReviewerActor = Annotated[Principal, Depends(authorize_reviewer)]
 
 
 class Command(BaseModel):
@@ -67,9 +65,9 @@ class Workflow(BaseModel):
     created_at: datetime
 
 
-def load(conn, workflow_id, *, lock=False):
-    query = "SELECT * FROM aegisx.workflows WHERE id = %s"
-    row = conn.execute(query + (" FOR UPDATE" if lock else ""), (workflow_id,)).fetchone()
+def load(conn, workflow_id, tenant_id, *, lock=False):
+    query = "SELECT * FROM aegisx.workflows WHERE id = %s AND tenant_id = %s"
+    row = conn.execute(query + (" FOR UPDATE" if lock else ""), (workflow_id, tenant_id)).fetchone()
     if row is None:
         raise HTTPException(404, "Workflow not found")
     if digest(row["intent"]) != row["intent_hash"]:
@@ -77,34 +75,34 @@ def load(conn, workflow_id, *, lock=False):
     return row
 
 
-@router.post("", status_code=201, response_model=Workflow, dependencies=operator)
-def create(intent: Intent):
+@router.post("", status_code=201, response_model=Workflow)
+def create(intent: Intent, principal: OperatorActor):
     workflow_id = uuid4()
     contract = intent.model_dump(mode="json")
     with connect() as conn:
         conn.execute(
-            "INSERT INTO aegisx.workflows (id, intent, intent_hash) VALUES (%s, %s, %s)",
-            (workflow_id, Jsonb(contract), digest(contract)),
+            "INSERT INTO aegisx.workflows (id, intent, intent_hash, tenant_id) VALUES (%s, %s, %s, %s)",
+            (workflow_id, Jsonb(contract), digest(contract), principal.tenant_id),
         )
-        return load(conn, workflow_id)
+        return load(conn, workflow_id, principal.tenant_id)
 
 
-@router.get("/{workflow_id}", response_model=Workflow, dependencies=operator)
-def read(workflow_id: UUID):
+@router.get("/{workflow_id}", response_model=Workflow)
+def read(workflow_id: UUID, principal: OperatorActor):
     with connect() as conn:
-        return load(conn, workflow_id)
+        return load(conn, workflow_id, principal.tenant_id)
 
 
-@router.get("/{workflow_id}/review-context", response_model=Workflow, dependencies=reviewer)
-def review_context(workflow_id: UUID):
+@router.get("/{workflow_id}/review-context", response_model=Workflow)
+def review_context(workflow_id: UUID, principal: ReviewerActor):
     with connect() as conn:
-        return load(conn, workflow_id)
+        return load(conn, workflow_id, principal.tenant_id)
 
 
-@router.get("/{workflow_id}/context/{goal_id}", dependencies=operator)
-def context(workflow_id: UUID, goal_id: str):
+@router.get("/{workflow_id}/context/{goal_id}")
+def context(workflow_id: UUID, goal_id: str, principal: OperatorActor):
     with connect() as conn:
-        row = load(conn, workflow_id)
+        row = load(conn, workflow_id, principal.tenant_id)
         intent = Intent.model_validate(row["intent"])
         graph = {goal.id: goal for goal in intent.goals}
         if goal_id not in graph:
@@ -113,11 +111,11 @@ def context(workflow_id: UUID, goal_id: str):
         refs = conn.execute(
             """SELECT DISTINCT ON (payload->>'goal_id')
                       payload->>'goal_id' AS goal_id, revision, event_hash
-               FROM aegisx.workflow_events WHERE workflow_id = %s AND revision <= %s
+               FROM aegisx.workflow_events WHERE workflow_id = %s AND tenant_id = %s AND revision <= %s
                AND payload->>'outcome' = 'verified'
                AND payload->>'goal_id' = ANY(%s)
                ORDER BY payload->>'goal_id', revision DESC""",
-            (workflow_id, row["revision"], nodes),
+            (workflow_id, principal.tenant_id, row["revision"], nodes),
         ).fetchall()
         return {
             "revision": row["revision"], "contract_hash": row["intent_hash"],
@@ -134,24 +132,24 @@ def context(workflow_id: UUID, goal_id: str):
         }
 
 
-@router.get("/{workflow_id}/events", response_model=list[Event], dependencies=operator)
-def events(workflow_id: UUID, after: Annotated[int, Query(ge=0, lt=2**31 - 1)] = 0):
+@router.get("/{workflow_id}/events", response_model=list[Event])
+def events(workflow_id: UUID, principal: OperatorActor, after: Annotated[int, Query(ge=0, lt=2**31 - 1)] = 0):
     with connect() as conn:
-        load(conn, workflow_id)
+        load(conn, workflow_id, principal.tenant_id)
         return conn.execute(
             """SELECT revision, request_id, previous_hash, event_hash, payload
-               FROM aegisx.workflow_events WHERE workflow_id = %s AND revision > %s
+               FROM aegisx.workflow_events WHERE workflow_id = %s AND tenant_id = %s AND revision > %s
                ORDER BY revision LIMIT 100""",
-            (workflow_id, after),
+            (workflow_id, principal.tenant_id, after),
         ).fetchall()
 
 
-@router.post("/{workflow_id}/semantic-check", dependencies=operator)
-def semantic_check(workflow_id: UUID, candidate: SemanticCandidate):
+@router.post("/{workflow_id}/semantic-check")
+def semantic_check(workflow_id: UUID, candidate: SemanticCandidate, principal: OperatorActor):
+    with connect() as conn:
+        row = load(conn, workflow_id, principal.tenant_id)
     if os.getenv("AEGISX_SEMANTIC_INFERENCE") != "1":
         raise HTTPException(503, "Semantic inference is disabled")
-    with connect() as conn:
-        row = load(conn, workflow_id)
     if not inference_slot.acquire(blocking=False):
         raise HTTPException(429, "Semantic inference is busy")
     try:
@@ -166,8 +164,8 @@ def semantic_check(workflow_id: UUID, candidate: SemanticCandidate):
 def replay_or_check(conn, row, command, kind, actor):
     prior = conn.execute(
         """SELECT revision, request_id, previous_hash, event_hash, payload
-           FROM aegisx.workflow_events WHERE workflow_id = %s AND request_id = %s""",
-        (row["id"], command.request_id),
+           FROM aegisx.workflow_events WHERE workflow_id = %s AND request_id = %s AND tenant_id = %s""",
+        (row["id"], command.request_id, row["tenant_id"]),
     ).fetchone()
     if prior:
         if prior["payload"].get("actor", "shared:reviewer" if kind == "review" else "shared:operator") != actor:
@@ -191,8 +189,8 @@ def commit_event(conn, row, command, kind, outcome, reason, *, actor, goal_id=No
     if observations is not None:
         payload["observations"] = observations
     previous = conn.execute(
-        "SELECT event_hash FROM aegisx.workflow_events WHERE workflow_id = %s AND revision = %s",
-        (row["id"], row["revision"]),
+        "SELECT event_hash FROM aegisx.workflow_events WHERE workflow_id = %s AND revision = %s AND tenant_id = %s",
+        (row["id"], row["revision"], row["tenant_id"]),
     ).fetchone()
     if previous is None and row["revision"] != 0:
         raise HTTPException(503, "Evidence chain head unavailable")
@@ -206,9 +204,10 @@ def commit_event(conn, row, command, kind, outcome, reason, *, actor, goal_id=No
     )
     conn.execute(
         """INSERT INTO aegisx.workflow_events
-           (workflow_id, revision, request_id, previous_hash, event_hash, payload)
-           VALUES (%s, %s, %s, %s, %s, %s)""",
-        (row["id"], revision, command.request_id, previous_hash, event_hash, Jsonb(payload)),
+           (workflow_id, revision, request_id, previous_hash, event_hash, payload, tenant_id)
+           VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+        (row["id"], revision, command.request_id, previous_hash, event_hash, Jsonb(payload),
+         row["tenant_id"]),
     )
     return Event(
         revision=revision, request_id=command.request_id, previous_hash=previous_hash,
@@ -257,12 +256,12 @@ def classify_proposal(row, command: Proposal):
     return goal, policy_reason(row, intent, goal, command.goal_id, command.action)
 
 
-@router.post("/{workflow_id}/shadow-proposals", response_model=ShadowDecision, dependencies=operator)
-def shadow_proposal(workflow_id: UUID, command: Proposal):
+@router.post("/{workflow_id}/shadow-proposals", response_model=ShadowDecision)
+def shadow_proposal(workflow_id: UUID, command: Proposal, principal: OperatorActor):
     """Evaluate the current policy in a read-only transaction."""
     with connect() as conn:
         conn.execute("SET TRANSACTION READ ONLY")
-        row = load(conn, workflow_id)
+        row = load(conn, workflow_id, principal.tenant_id)
     if row["revision"] != command.expected_revision or row["status"] != "active":
         raise HTTPException(409, "Workflow is inactive or its revision changed")
     goal, reason = classify_proposal(row, command)
@@ -278,9 +277,10 @@ def shadow_proposal(workflow_id: UUID, command: Proposal):
 
 
 @router.post("/{workflow_id}/proposals", response_model=Event)
-def propose(workflow_id: UUID, command: Proposal, actor: OperatorActor):
+def propose(workflow_id: UUID, command: Proposal, principal: OperatorActor):
+    actor = principal.actor
     with connect() as conn:
-        row = load(conn, workflow_id, lock=True)
+        row = load(conn, workflow_id, principal.tenant_id, lock=True)
         prior = replay_or_check(conn, row, command, "proposal", actor)
         if prior:
             return prior
@@ -303,18 +303,19 @@ def propose(workflow_id: UUID, command: Proposal, actor: OperatorActor):
 
 
 @router.post("/{workflow_id}/recover", response_model=Event)
-def recover(workflow_id: UUID, command: Command, actor: OperatorActor):
+def recover(workflow_id: UUID, command: Command, principal: OperatorActor):
     """Resume a failed proposal with at most one eligible read-only goal."""
+    actor = principal.actor
     with connect() as conn:
-        row = load(conn, workflow_id, lock=True)
+        row = load(conn, workflow_id, principal.tenant_id, lock=True)
         prior = replay_or_check(conn, row, command, "recovery", actor)
         if prior:
             return prior
         if row["status"] != "active":
             raise HTTPException(409, "Only an active workflow can recover")
         latest = conn.execute(
-            "SELECT payload FROM aegisx.workflow_events WHERE workflow_id = %s AND revision = %s",
-            (workflow_id, row["revision"]),
+            "SELECT payload FROM aegisx.workflow_events WHERE workflow_id = %s AND revision = %s AND tenant_id = %s",
+            (workflow_id, row["revision"], row["tenant_id"]),
         ).fetchone()
         if not latest or latest["payload"]["outcome"] != "blocked" or latest["payload"]["kind"] != "proposal":
             raise HTTPException(409, "Recovery requires a blocked proposal at the current revision")
@@ -339,9 +340,10 @@ def recover(workflow_id: UUID, command: Command, actor: OperatorActor):
 
 
 @router.post("/{workflow_id}/reviews", response_model=Event)
-def review(workflow_id: UUID, command: Review, actor: ReviewerActor):
+def review(workflow_id: UUID, command: Review, principal: ReviewerActor):
+    actor = principal.actor
     with connect() as conn:
-        row = load(conn, workflow_id, lock=True)
+        row = load(conn, workflow_id, principal.tenant_id, lock=True)
         prior = replay_or_check(conn, row, command, "review", actor)
         if prior:
             return prior
@@ -350,8 +352,8 @@ def review(workflow_id: UUID, command: Review, actor: ReviewerActor):
             raise HTTPException(409, "Review must reference the current pending proposal")
         origin = conn.execute(
             """SELECT payload FROM aegisx.workflow_events
-               WHERE workflow_id = %s AND request_id = %s""",
-            (workflow_id, command.proposal_id),
+               WHERE workflow_id = %s AND request_id = %s AND tenant_id = %s""",
+            (workflow_id, command.proposal_id, row["tenant_id"]),
         ).fetchone()
         if origin is None:
             raise HTTPException(503, "Pending proposal evidence unavailable")
@@ -374,9 +376,10 @@ def review(workflow_id: UUID, command: Review, actor: ReviewerActor):
 
 
 @router.post("/{workflow_id}/terminate", response_model=Event)
-def terminate(workflow_id: UUID, command: Command, actor: OperatorActor):
+def terminate(workflow_id: UUID, command: Command, principal: OperatorActor):
+    actor = principal.actor
     with connect() as conn:
-        row = load(conn, workflow_id, lock=True)
+        row = load(conn, workflow_id, principal.tenant_id, lock=True)
         prior = replay_or_check(conn, row, command, "terminate", actor)
         if prior:
             return prior

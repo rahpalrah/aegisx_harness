@@ -6,12 +6,15 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import psycopg
+from datetime import datetime, timezone
+
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.runtime import authorize, connect, identity_config
+from app.admin import router as admin
+from app.runtime import Principal, authorize, connect, identity_config
 from app.semantic import signals
 from app.workflows import router as workflows
 
@@ -26,6 +29,7 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(title="AegisX Runtime Integrity API", version="0.1.0", lifespan=lifespan)
 app.include_router(workflows)
+app.include_router(admin)
 web = Path(__file__).parent / "web"
 
 
@@ -54,7 +58,7 @@ class Decision(Proposal):
     completion_verified: bool
 
 
-auth = [Depends(authorize)]
+Tenant = Annotated[Principal, Depends(authorize)]
 
 
 @app.get("/", include_in_schema=False)
@@ -118,49 +122,50 @@ def ready():
             conn.execute("SELECT 1 FROM aegisx.decisions LIMIT 1")
             conn.execute("SELECT 1 FROM aegisx.workflows LIMIT 1")
             conn.execute("SELECT 1 FROM aegisx.workflow_events LIMIT 1")
+            conn.execute("SELECT 1 FROM aegisx.tenants LIMIT 1")
     except (psycopg.Error, KeyError, ValueError):
         raise HTTPException(503, "Database unavailable") from None
     return {"status": "ready"}
 
 
-@app.post("/v1/contracts", status_code=201, response_model=ContractRecord, dependencies=auth)
-def create_contract(contract: Contract):
+@app.post("/v1/contracts", status_code=201, response_model=ContractRecord)
+def create_contract(contract: Contract, principal: Tenant):
     contract_id = uuid4()
     with connect() as conn:
         conn.execute(
-            "INSERT INTO aegisx.contracts (id, goal, allow_resolution) VALUES (%s, %s, %s)",
-            (contract_id, contract.goal, contract.allow_resolution),
+            "INSERT INTO aegisx.contracts (id, goal, allow_resolution, tenant_id) VALUES (%s, %s, %s, %s)",
+            (contract_id, contract.goal, contract.allow_resolution, principal.tenant_id),
         )
         conn.execute("INSERT INTO aegisx.incidents (contract_id) VALUES (%s)", (contract_id,))
     return ContractRecord(id=contract_id, incident_status="open", **contract.model_dump())
 
 
-def load_contract(conn, contract_id):
+def load_contract(conn, contract_id, tenant_id):
     record = conn.execute(
         """SELECT c.id, c.goal, c.allow_resolution, i.status AS incident_status
            FROM aegisx.incidents i JOIN aegisx.contracts c ON i.contract_id = c.id
-           WHERE c.id = %s FOR UPDATE OF i""",
-        (contract_id,),
+           WHERE c.id = %s AND c.tenant_id = %s FOR UPDATE OF i""",
+        (contract_id, tenant_id),
     ).fetchone()
     if record is None:
         raise HTTPException(404, "Contract not found")
     return record
 
 
-@app.get("/v1/contracts/{contract_id}", response_model=ContractRecord, dependencies=auth)
-def get_contract(contract_id: UUID):
+@app.get("/v1/contracts/{contract_id}", response_model=ContractRecord)
+def get_contract(contract_id: UUID, principal: Tenant):
     with connect() as conn:
-        return load_contract(conn, contract_id)
+        return load_contract(conn, contract_id, principal.tenant_id)
 
 
-@app.post("/v1/contracts/{contract_id}/actions", response_model=Decision, dependencies=auth)
-def decide(contract_id: UUID, proposal: Proposal):
+@app.post("/v1/contracts/{contract_id}/actions", response_model=Decision)
+def decide(contract_id: UUID, proposal: Proposal, principal: Tenant):
     with connect() as conn:
-        contract = load_contract(conn, contract_id)
+        contract = load_contract(conn, contract_id, principal.tenant_id)
         previous = conn.execute(
             """SELECT operation_id, action, decision, reason, observed_status, completion_verified
-               FROM aegisx.decisions WHERE contract_id = %s AND operation_id = %s""",
-            (contract_id, proposal.operation_id),
+               FROM aegisx.decisions WHERE contract_id = %s AND operation_id = %s AND tenant_id = %s""",
+            (contract_id, proposal.operation_id, principal.tenant_id),
         ).fetchone()
         if previous:
             if previous["action"] != proposal.action:
@@ -190,21 +195,53 @@ def decide(contract_id: UUID, proposal: Proposal):
         )
         conn.execute(
             """INSERT INTO aegisx.decisions
-               (contract_id, operation_id, action, decision, reason, observed_status, completion_verified)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+               (contract_id, operation_id, action, decision, reason, observed_status, completion_verified, tenant_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
             (contract_id, result.operation_id, result.action, result.decision, result.reason,
-             result.observed_status, result.completion_verified),
+             result.observed_status, result.completion_verified, principal.tenant_id),
         )
         return result
 
 
-@app.get("/v1/contracts/{contract_id}/evidence", response_model=list[Decision], dependencies=auth)
-def evidence(contract_id: UUID, offset: Annotated[int, Query(ge=0)] = 0):
+@app.get("/v1/contracts/{contract_id}/evidence", response_model=list[Decision])
+def evidence(contract_id: UUID, principal: Tenant, offset: Annotated[int, Query(ge=0)] = 0):
     with connect() as conn:
-        load_contract(conn, contract_id)
+        load_contract(conn, contract_id, principal.tenant_id)
         return conn.execute(
             """SELECT operation_id, action, decision, reason, observed_status, completion_verified
-               FROM aegisx.decisions WHERE contract_id = %s ORDER BY created_at, operation_id
-               LIMIT 100 OFFSET %s""",
-            (contract_id, offset),
+               FROM aegisx.decisions WHERE contract_id = %s AND tenant_id = %s
+               ORDER BY created_at, operation_id LIMIT 100 OFFSET %s""",
+            (contract_id, principal.tenant_id, offset),
         ).fetchall()
+
+
+class Usage(BaseModel):
+    tenant_id: UUID
+    month: str
+    requests: int = Field(description="Authenticated requests admitted by the rate limiter")
+    workflows_created: int
+    events_recorded: int
+    rate_limit_per_minute: int
+
+
+@app.get("/v2/usage", response_model=Usage, tags=["Usage"])
+def usage(principal: Tenant, month: Annotated[str | None, Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")] = None):
+    """Calendar-month (UTC) usage for the calling tenant."""
+    month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    start = f"{month}-01 00:00:00+00"
+    with connect() as conn:
+        counts = conn.execute(
+            """SELECT
+                 (SELECT coalesce(sum(requests), 0) FROM aegisx.rate_limit_windows
+                   WHERE tenant_id = %(t)s AND window_start >= %(s)s::timestamptz
+                     AND window_start < %(s)s::timestamptz + interval '1 month')::bigint AS requests,
+                 (SELECT count(*) FROM aegisx.workflows
+                   WHERE tenant_id = %(t)s AND created_at >= %(s)s::timestamptz
+                     AND created_at < %(s)s::timestamptz + interval '1 month') AS workflows_created,
+                 (SELECT count(*) FROM aegisx.workflow_events
+                   WHERE tenant_id = %(t)s AND created_at >= %(s)s::timestamptz
+                     AND created_at < %(s)s::timestamptz + interval '1 month') AS events_recorded,
+                 (SELECT rate_limit_per_minute FROM aegisx.tenants WHERE id = %(t)s) AS rate_limit_per_minute""",
+            {"t": principal.tenant_id, "s": start},
+        ).fetchone()
+    return Usage(tenant_id=principal.tenant_id, month=month, **counts)
