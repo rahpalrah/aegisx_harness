@@ -29,7 +29,7 @@ $ErrorActionPreference = 'Stop'
 
 function Invoke-Azure {
     param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments)
-    $result = & az @Arguments
+    $result = & az @Arguments --only-show-errors
     if ($LASTEXITCODE -ne 0) { throw "Azure CLI operation failed with exit code $LASTEXITCODE" }
     $result
 }

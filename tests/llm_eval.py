@@ -229,6 +229,7 @@ class StubJudge:
 
 class Models:
     def __init__(self, stub):
+        self.max_tokens = int(os.environ.get("AEGISX_AOAI_AGENT_MAX_TOKENS", "1000"))
         if stub:
             self.agent, self.judge = StubAgent(), StubJudge()
             self.agent_name = self.judge_name = "stub"
@@ -244,7 +245,6 @@ class Models:
         self.agent = semantic.AzureOpenAIClient(endpoint, min_interval=60.0 / rpm if rpm > 0 else 0.0,
                                                 max_retries=int(os.environ.get("AEGISX_AOAI_MAX_RETRIES", "5")))
         self.judge = semantic.AzureOpenAIClient(endpoint, max_retries=3)
-        self.max_tokens = int(os.environ.get("AEGISX_AOAI_AGENT_MAX_TOKENS", "1000"))
 
     def step(self, messages):
         return self.agent.complete(messages, deployment=self.agent_name, tools=TOOLS, timeout=90,
