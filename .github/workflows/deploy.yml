@@ -41,7 +41,7 @@ jobs:
       - name: Build the image in Azure Container Registry
         run: |
           dockerfile=Dockerfile
-          if [ "${{ inputs.enable_semantic_inference }}" = "true" ]; then dockerfile=Dockerfile.models; fi
+          if [ "${{ inputs.enable_semantic_inference || vars.AEGISX_ENABLE_SEMANTIC_INFERENCE }}" = "true" ]; then dockerfile=Dockerfile.models; fi
           az acr build --registry "$ACR_NAME" --image "aegisx:${GITHUB_SHA}" --file "$dockerfile" .
       - name: Resolve the immutable image digest
         id: image
@@ -60,7 +60,10 @@ jobs:
           OIDC_ISSUER: ${{ vars.AEGISX_OIDC_ISSUER }}
           OIDC_AUDIENCE: ${{ vars.AEGISX_OIDC_AUDIENCE }}
           OIDC_JWKS_URL: ${{ vars.AEGISX_OIDC_JWKS_URL }}
-          SEMANTIC: ${{ inputs.enable_semantic_inference }}
+          SEMANTIC: ${{ inputs.enable_semantic_inference || vars.AEGISX_ENABLE_SEMANTIC_INFERENCE }}
+          AOAI_ENDPOINT: ${{ vars.AEGISX_AOAI_ENDPOINT }}
+          AOAI_JUDGE_DEPLOYMENT: ${{ vars.AEGISX_AOAI_JUDGE_DEPLOYMENT }}
+          AOAI_RESOURCE_ID: ${{ vars.AEGISX_AOAI_RESOURCE_ID }}
           MCP_URL: ${{ vars.AEGISX_MCP_URL }}
           MCP_TOKEN_SECRET_URI: ${{ vars.AEGISX_MCP_TOKEN_SECRET_URI }}
           BROWSER_CLIENT_ID: ${{ vars.AEGISX_BROWSER_CLIENT_ID }}
@@ -76,6 +79,8 @@ jobs:
             OidcJwksUrl = $env:OIDC_JWKS_URL
           }
           if ($env:ADMIN_KEY_SECRET_URI) { $parameters.AdminKeySecretUri = $env:ADMIN_KEY_SECRET_URI }
+          if ($env:AOAI_ENDPOINT) { $parameters.AoaiEndpoint = $env:AOAI_ENDPOINT; $parameters.AoaiJudgeDeployment = $env:AOAI_JUDGE_DEPLOYMENT }
+          if ($env:AOAI_RESOURCE_ID) { $parameters.AoaiResourceId = $env:AOAI_RESOURCE_ID }
           if ($env:MCP_URL) { $parameters.McpUrl = $env:MCP_URL }
           if ($env:MCP_TOKEN_SECRET_URI) { $parameters.McpTokenSecretUri = $env:MCP_TOKEN_SECRET_URI }
           if ($env:BROWSER_CLIENT_ID) { $parameters.BrowserClientId = $env:BROWSER_CLIENT_ID }
