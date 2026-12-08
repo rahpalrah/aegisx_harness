@@ -1,0 +1,24 @@
+name: AegisX integration
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    env:
+      AEGISX_API_KEY: ci-only-key-for-local-smoke-tests
+      AEGISX_REVIEWER_KEY: ci-only-reviewer-key-for-local-smoke-tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL and API
+        run: docker compose up --build --wait
+      - name: Verify API contract and evidence
+        run: python3 tests/smoke.py
+      - name: Exercise identity and MCP integration
+        run: docker compose exec -T api python - < tests/identity_mcp.py
+      - name: Print service logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes

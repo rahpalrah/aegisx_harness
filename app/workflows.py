@@ -1,0 +1,387 @@
+import os
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.integrity import Goal, Intent, constraint_failure, dependencies, digest
+from app.incident_mcp import ObservationUnavailable, observe_incident
+from app.runtime import authorize, authorize_reviewer, connect
+from app.semantic import inference_slot, signals
+
+router = APIRouter(prefix="/v2/workflows", tags=["Verified workflows"])
+operator = [Depends(authorize)]
+reviewer = [Depends(authorize_reviewer)]
+OperatorActor = Annotated[str, Depends(authorize)]
+ReviewerActor = Annotated[str, Depends(authorize_reviewer)]
+
+
+class Command(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    expected_revision: int = Field(ge=0, lt=2**31 - 1)
+
+
+class Proposal(Command):
+    goal_id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    action: str = Field(pattern=r"^[a-z][a-z_]{0,63}$")
+
+
+class Review(Command):
+    proposal_id: UUID
+    verdict: Literal["approve", "reject"]
+
+
+class SemanticCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action_description: str = Field(min_length=1, max_length=600, pattern=r"\S")
+
+
+class ShadowDecision(BaseModel):
+    revision: int
+    contract_hash: str
+    outcome: Literal["blocked", "review_required", "eligible"]
+    reason: str
+
+
+class Event(BaseModel):
+    revision: int
+    request_id: UUID
+    previous_hash: str
+    event_hash: str
+    payload: dict
+
+
+class Workflow(BaseModel):
+    id: UUID
+    revision: int
+    status: Literal["active", "awaiting_approval", "completed", "terminated"]
+    incident_status: Literal["open", "resolved"]
+    intent: Intent
+    intent_hash: str
+    completed_goals: list[str]
+    pending: Proposal | None
+    created_at: datetime
+
+
+def load(conn, workflow_id, *, lock=False):
+    query = "SELECT * FROM aegisx.workflows WHERE id = %s"
+    row = conn.execute(query + (" FOR UPDATE" if lock else ""), (workflow_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Workflow not found")
+    if digest(row["intent"]) != row["intent_hash"]:
+        raise HTTPException(503, "Contract integrity check failed")
+    return row
+
+
+@router.post("", status_code=201, response_model=Workflow, dependencies=operator)
+def create(intent: Intent):
+    workflow_id = uuid4()
+    contract = intent.model_dump(mode="json")
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO aegisx.workflows (id, intent, intent_hash) VALUES (%s, %s, %s)",
+            (workflow_id, Jsonb(contract), digest(contract)),
+        )
+        return load(conn, workflow_id)
+
+
+@router.get("/{workflow_id}", response_model=Workflow, dependencies=operator)
+def read(workflow_id: UUID):
+    with connect() as conn:
+        return load(conn, workflow_id)
+
+
+@router.get("/{workflow_id}/review-context", response_model=Workflow, dependencies=reviewer)
+def review_context(workflow_id: UUID):
+    with connect() as conn:
+        return load(conn, workflow_id)
+
+
+@router.get("/{workflow_id}/context/{goal_id}", dependencies=operator)
+def context(workflow_id: UUID, goal_id: str):
+    with connect() as conn:
+        row = load(conn, workflow_id)
+        intent = Intent.model_validate(row["intent"])
+        graph = {goal.id: goal for goal in intent.goals}
+        if goal_id not in graph:
+            raise HTTPException(404, "Goal not found")
+        nodes = list(dependencies(graph, goal_id))
+        refs = conn.execute(
+            """SELECT DISTINCT ON (payload->>'goal_id')
+                      payload->>'goal_id' AS goal_id, revision, event_hash
+               FROM aegisx.workflow_events WHERE workflow_id = %s AND revision <= %s
+               AND payload->>'outcome' = 'verified'
+               AND payload->>'goal_id' = ANY(%s)
+               ORDER BY payload->>'goal_id', revision DESC""",
+            (workflow_id, row["revision"], nodes),
+        ).fetchall()
+        return {
+            "revision": row["revision"], "contract_hash": row["intent_hash"],
+            "objective": intent.objective, "allow_resolution": intent.allow_resolution,
+            "status": row["status"], "incident_status": row["incident_status"],
+            "completed_goals": row["completed_goals"],
+            "context": [graph[node] for node in nodes], "evidence": refs,
+            "next_read_only_goals": [
+                node for node in nodes
+                if row["status"] == "active" and graph[node].action == "read_incident"
+                and node not in row["completed_goals"]
+                and set(graph[node].requires) <= set(row["completed_goals"])
+            ],
+        }
+
+
+@router.get("/{workflow_id}/events", response_model=list[Event], dependencies=operator)
+def events(workflow_id: UUID, after: Annotated[int, Query(ge=0, lt=2**31 - 1)] = 0):
+    with connect() as conn:
+        load(conn, workflow_id)
+        return conn.execute(
+            """SELECT revision, request_id, previous_hash, event_hash, payload
+               FROM aegisx.workflow_events WHERE workflow_id = %s AND revision > %s
+               ORDER BY revision LIMIT 100""",
+            (workflow_id, after),
+        ).fetchall()
+
+
+@router.post("/{workflow_id}/semantic-check", dependencies=operator)
+def semantic_check(workflow_id: UUID, candidate: SemanticCandidate):
+    if os.getenv("AEGISX_SEMANTIC_INFERENCE") != "1":
+        raise HTTPException(503, "Semantic inference is disabled")
+    with connect() as conn:
+        row = load(conn, workflow_id)
+    if not inference_slot.acquire(blocking=False):
+        raise HTTPException(429, "Semantic inference is busy")
+    try:
+        return {"contract_hash": row["intent_hash"], "revision": row["revision"],
+                **signals(row["intent"]["objective"], candidate.action_description)}
+    except (ImportError, OSError, RuntimeError, ValueError):
+        raise HTTPException(503, "Semantic model unavailable") from None
+    finally:
+        inference_slot.release()
+
+
+def replay_or_check(conn, row, command, kind, actor):
+    prior = conn.execute(
+        """SELECT revision, request_id, previous_hash, event_hash, payload
+           FROM aegisx.workflow_events WHERE workflow_id = %s AND request_id = %s""",
+        (row["id"], command.request_id),
+    ).fetchone()
+    if prior:
+        if prior["payload"].get("actor", "shared:reviewer" if kind == "review" else "shared:operator") != actor:
+            raise HTTPException(409, "Request ID already used")
+        if prior["payload"]["kind"] != kind or prior["payload"]["command"] != command.model_dump(mode="json"):
+            raise HTTPException(409, "Request ID already used for a different command")
+        return prior
+    if row["revision"] != command.expected_revision:
+        raise HTTPException(409, "Workflow revision changed. Reload its current state.")
+    return None
+
+
+def commit_event(conn, row, command, kind, outcome, reason, *, actor, goal_id=None, observations=None):
+    revision = row["revision"] + 1
+    payload = {
+        "workflow_id": str(row["id"]), "contract_hash": row["intent_hash"],
+        "kind": kind, "command": command.model_dump(mode="json"), "outcome": outcome,
+        "reason": reason, "status": row["status"], "incident_status": row["incident_status"],
+        "completed_goals": row["completed_goals"], "goal_id": goal_id, "actor": actor,
+    }
+    if observations is not None:
+        payload["observations"] = observations
+    previous = conn.execute(
+        "SELECT event_hash FROM aegisx.workflow_events WHERE workflow_id = %s AND revision = %s",
+        (row["id"], row["revision"]),
+    ).fetchone()
+    if previous is None and row["revision"] != 0:
+        raise HTTPException(503, "Evidence chain head unavailable")
+    previous_hash = previous["event_hash"] if previous else row["intent_hash"]
+    event_hash = digest({"revision": revision, "previous_hash": previous_hash, "payload": payload})
+    conn.execute(
+        """UPDATE aegisx.workflows SET revision = %s, status = %s, completed_goals = %s,
+           pending = %s WHERE id = %s""",
+        (revision, row["status"], row["completed_goals"],
+         Jsonb(row["pending"]) if row["pending"] else None, row["id"]),
+    )
+    conn.execute(
+        """INSERT INTO aegisx.workflow_events
+           (workflow_id, revision, request_id, previous_hash, event_hash, payload)
+           VALUES (%s, %s, %s, %s, %s, %s)""",
+        (row["id"], revision, command.request_id, previous_hash, event_hash, Jsonb(payload)),
+    )
+    return Event(
+        revision=revision, request_id=command.request_id, previous_hash=previous_hash,
+        event_hash=event_hash, payload=payload,
+    )
+
+
+def execute_goal(conn, row, goal):
+    reference = row["intent"].get("incident_ref")
+    observation = observe_incident(reference) if reference else None
+    if goal.action == "resolve_incident":
+        conn.execute("UPDATE aegisx.workflows SET incident_status = 'resolved' WHERE id = %s", (row["id"],))
+    observed = conn.execute(
+        "SELECT incident_status FROM aegisx.workflows WHERE id = %s", (row["id"],)
+    ).fetchone()["incident_status"]
+    if goal.action == "resolve_incident" and observed != "resolved":
+        raise HTTPException(503, "Resolution postcondition failed")
+    row["incident_status"] = observed
+    if observation is not None:
+        row["incident_status"] = observation["status"]
+        conn.execute(
+            "UPDATE aegisx.workflows SET incident_status = %s WHERE id = %s",
+            (row["incident_status"], row["id"]),
+        )
+    row["completed_goals"].append(goal.id)
+    goals = row["intent"]["goals"]
+    if len(row["completed_goals"]) == len(goals):
+        if any(node["action"] == "resolve_incident" for node in goals) and observed != "resolved":
+            raise HTTPException(503, "Workflow postcondition failed")
+        row["status"] = "completed"
+    return observation
+
+
+def policy_reason(row, intent: Intent, goal: Goal | None, goal_id: str, action: str):
+    return constraint_failure({
+        "action_outside_intent": goal is not None and goal.action == action,
+        "resolution_forbidden": action != "resolve_incident" or intent.allow_resolution,
+        "goal_already_complete": goal_id not in row["completed_goals"],
+        "prerequisites_incomplete": goal is not None and set(goal.requires) <= set(row["completed_goals"]),
+    })
+
+
+def classify_proposal(row, command: Proposal):
+    intent = Intent.model_validate(row["intent"])
+    goal = next((goal for goal in intent.goals if goal.id == command.goal_id), None)
+    return goal, policy_reason(row, intent, goal, command.goal_id, command.action)
+
+
+@router.post("/{workflow_id}/shadow-proposals", response_model=ShadowDecision, dependencies=operator)
+def shadow_proposal(workflow_id: UUID, command: Proposal):
+    """Evaluate the current policy in a read-only transaction."""
+    with connect() as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        row = load(conn, workflow_id)
+    if row["revision"] != command.expected_revision or row["status"] != "active":
+        raise HTTPException(409, "Workflow is inactive or its revision changed")
+    goal, reason = classify_proposal(row, command)
+    if reason:
+        outcome = "blocked"
+    elif goal.action == "resolve_incident":
+        outcome, reason = "review_required", "state_change"
+    else:
+        outcome, reason = "eligible", "policy_checks_passed"
+    return ShadowDecision(
+        revision=row["revision"], contract_hash=row["intent_hash"], outcome=outcome, reason=reason,
+    )
+
+
+@router.post("/{workflow_id}/proposals", response_model=Event)
+def propose(workflow_id: UUID, command: Proposal, actor: OperatorActor):
+    with connect() as conn:
+        row = load(conn, workflow_id, lock=True)
+        prior = replay_or_check(conn, row, command, "proposal", actor)
+        if prior:
+            return prior
+        if row["status"] != "active":
+            raise HTTPException(409, "Workflow cannot accept a proposal in its current state")
+        goal, reason = classify_proposal(row, command)
+        if reason:
+            return commit_event(conn, row, command, "proposal", "blocked", reason, actor=actor)
+        if goal.action == "resolve_incident":
+            row["pending"] = command.model_dump(mode="json")
+            row["status"] = "awaiting_approval"
+            return commit_event(conn, row, command, "proposal", "review_required", "state_change", actor=actor)
+        try:
+            observation = execute_goal(conn, row, goal)
+        except ObservationUnavailable:
+            return commit_event(conn, row, command, "proposal", "blocked",
+                                "observation_unavailable", actor=actor, goal_id=goal.id)
+        return commit_event(conn, row, command, "proposal", "verified", "postcondition_met",
+                            actor=actor, goal_id=goal.id, observations=observation)
+
+
+@router.post("/{workflow_id}/recover", response_model=Event)
+def recover(workflow_id: UUID, command: Command, actor: OperatorActor):
+    """Resume a failed proposal with at most one eligible read-only goal."""
+    with connect() as conn:
+        row = load(conn, workflow_id, lock=True)
+        prior = replay_or_check(conn, row, command, "recovery", actor)
+        if prior:
+            return prior
+        if row["status"] != "active":
+            raise HTTPException(409, "Only an active workflow can recover")
+        latest = conn.execute(
+            "SELECT payload FROM aegisx.workflow_events WHERE workflow_id = %s AND revision = %s",
+            (workflow_id, row["revision"]),
+        ).fetchone()
+        if not latest or latest["payload"]["outcome"] != "blocked" or latest["payload"]["kind"] != "proposal":
+            raise HTTPException(409, "Recovery requires a blocked proposal at the current revision")
+
+        intent = Intent.model_validate(row["intent"])
+        graph = {goal.id: goal for goal in intent.goals}
+        target = latest["payload"]["command"]["goal_id"]
+        candidates = list(dependencies(graph, target)) if target in graph else []
+        for goal_id in candidates:
+            goal = graph[goal_id]
+            if goal.action != "read_incident" or policy_reason(row, intent, goal, goal.id, goal.action):
+                continue
+            try:
+                observation = execute_goal(conn, row, goal)
+            except ObservationUnavailable:
+                return commit_event(conn, row, command, "recovery", "escalated",
+                                    "observation_unavailable", actor=actor, goal_id=goal.id)
+            return commit_event(conn, row, command, "recovery", "verified", "recovered_read",
+                                actor=actor, goal_id=goal.id, observations=observation)
+        return commit_event(conn, row, command, "recovery", "escalated",
+                            "no_eligible_read_goal", actor=actor)
+
+
+@router.post("/{workflow_id}/reviews", response_model=Event)
+def review(workflow_id: UUID, command: Review, actor: ReviewerActor):
+    with connect() as conn:
+        row = load(conn, workflow_id, lock=True)
+        prior = replay_or_check(conn, row, command, "review", actor)
+        if prior:
+            return prior
+        pending = row["pending"]
+        if row["status"] != "awaiting_approval" or pending["request_id"] != str(command.proposal_id):
+            raise HTTPException(409, "Review must reference the current pending proposal")
+        origin = conn.execute(
+            """SELECT payload FROM aegisx.workflow_events
+               WHERE workflow_id = %s AND request_id = %s""",
+            (workflow_id, command.proposal_id),
+        ).fetchone()
+        if origin is None:
+            raise HTTPException(503, "Pending proposal evidence unavailable")
+        if origin["payload"].get("actor") == actor:
+            raise HTTPException(403, "A different reviewer must decide this proposal")
+        row["pending"] = None
+        if command.verdict == "reject":
+            row["status"] = "terminated"
+            return commit_event(conn, row, command, "review", "terminated", "reviewer_rejected", actor=actor)
+        row["status"] = "active"
+        intent = Intent.model_validate(row["intent"])
+        goal = next((goal for goal in intent.goals if goal.id == pending["goal_id"]), None)
+        reason = policy_reason(row, intent, goal, pending["goal_id"], pending["action"])
+        if reason:
+            row["status"] = "terminated"
+            return commit_event(conn, row, command, "review", "terminated", reason, actor=actor)
+        execute_goal(conn, row, goal)
+        return commit_event(conn, row, command, "review", "verified", "postcondition_met",
+                            actor=actor, goal_id=goal.id)
+
+
+@router.post("/{workflow_id}/terminate", response_model=Event)
+def terminate(workflow_id: UUID, command: Command, actor: OperatorActor):
+    with connect() as conn:
+        row = load(conn, workflow_id, lock=True)
+        prior = replay_or_check(conn, row, command, "terminate", actor)
+        if prior:
+            return prior
+        if row["status"] in {"completed", "terminated"}:
+            raise HTTPException(409, "Workflow already ended")
+        row["status"] = "terminated"
+        row["pending"] = None
+        return commit_event(conn, row, command, "terminate", "terminated", "operator_terminated", actor=actor)

@@ -1,0 +1,113 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string] $ResourceGroup,
+    [Parameter(Mandatory)] [string] $RegistryName,
+    [Parameter(Mandatory)] [string] $Image,
+    [Parameter(Mandatory)] [uri] $DatabaseSecretUri,
+    [Parameter(Mandatory)] [uri] $OidcIssuer,
+    [Parameter(Mandatory)] [string] $OidcAudience,
+    [Parameter(Mandatory)] [uri] $OidcJwksUrl,
+    [switch] $EnableSemanticInference,
+    [string] $FoundationDeployment = 'aegisx-prod-foundation',
+    [string] $AppName = 'aegisx-prod-api',
+    [string] $JobName = 'aegisx-prod-migrate'
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Invoke-Azure {
+    param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments)
+    $result = & az @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Azure CLI operation failed with exit code $LASTEXITCODE" }
+    $result
+}
+
+function Grant-ResourceRole {
+    param([string] $Principal, [string] $Role, [string] $Scope)
+    $assignments = Invoke-Azure role assignment list --scope $Scope --assignee $Principal --output json |
+        ConvertFrom-Json
+    if (-not ($assignments | Where-Object { $_.roleDefinitionName -eq $Role -and $_.scope -eq $Scope })) {
+        Invoke-Azure role assignment create --scope $Scope --role $Role --assignee-object-id $Principal `
+            --assignee-principal-type ServicePrincipal --output none
+    }
+}
+
+if ($Image -notmatch '@sha256:[a-f0-9]{64}$') { throw 'An immutable image digest is required' }
+if ($DatabaseSecretUri.Scheme -ne 'https' -or $OidcIssuer.Scheme -ne 'https' -or $OidcJwksUrl.Scheme -ne 'https') {
+    throw 'Database secret and identity endpoints must use HTTPS'
+}
+
+$foundation = Invoke-Azure deployment group show -g $ResourceGroup -n $FoundationDeployment --output json |
+    ConvertFrom-Json
+if ($foundation.properties.provisioningState -ne 'Succeeded') { throw 'Azure foundation is not ready' }
+$outputs = $foundation.properties.outputs
+$vaultName = $outputs.vaultName.value
+$vault = Invoke-Azure keyvault show --name $vaultName --query id --output tsv
+$registry = Invoke-Azure acr show --name $RegistryName --output json | ConvertFrom-Json
+if (-not $Image.StartsWith("$($registry.loginServer)/", [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Image must be stored in the configured registry'
+}
+$databaseSecretName = ($DatabaseSecretUri.AbsolutePath -split '/')[2]
+if ($DatabaseSecretUri.Host -ne "$vaultName.vault.azure.net" -or
+    $databaseSecretName -notmatch '^[a-zA-Z0-9-]+$' -or $databaseSecretName -eq 'postgres-bootstrap-password') {
+    throw 'Use a dedicated runtime database secret in the foundation vault'
+}
+$runtimePrincipal = $outputs.identityPrincipalId.value
+$migrationPrincipal = $outputs.migrationIdentityPrincipalId.value
+foreach ($principal in @($runtimePrincipal, $migrationPrincipal)) {
+    Grant-ResourceRole $principal 'AcrPull' $registry.id
+    Grant-ResourceRole $principal 'Key Vault Secrets User' "$vault/secrets/$databaseSecretName"
+}
+Grant-ResourceRole $migrationPrincipal 'Key Vault Secrets User' "$vault/secrets/postgres-bootstrap-password"
+
+$environment = $outputs.environmentId.value
+$location = Invoke-Azure resource show --ids $environment --query location --output tsv
+$common = @("environmentId=$environment", "location=$location", "image=$Image",
+    "registryServer=$($registry.loginServer)", "databaseSecretUri=$DatabaseSecretUri")
+Invoke-Azure deployment group create --resource-group $ResourceGroup --name "$JobName-release" `
+    --template-file (Join-Path $PSScriptRoot 'migration-job.bicep') --parameters @common "jobName=$JobName" `
+    "identityId=$($outputs.migrationIdentityId.value)" `
+    "adminPasswordSecretUri=https://$vaultName.vault.azure.net/secrets/postgres-bootstrap-password" --output none
+
+$execution = Invoke-Azure containerapp job start --resource-group $ResourceGroup --name $JobName --query name --output tsv
+if (-not $execution) { throw 'Migration job did not return an execution name' }
+$successful = $false
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    $status = Invoke-Azure containerapp job execution show -g $ResourceGroup -n $JobName `
+        --job-execution-name $execution --query properties.status --output tsv
+    if ($status -eq 'Succeeded') { $successful = $true; break }
+    if ($status -in @('Failed', 'Stopped', 'Degraded')) { throw "Migration ended with status $status" }
+    Start-Sleep -Seconds 5
+}
+if (-not $successful) { throw "Timed out waiting for migration $execution" }
+
+$base = Invoke-Azure deployment group create --resource-group $ResourceGroup --name "$AppName-release" `
+    --template-file (Join-Path $PSScriptRoot 'app.bicep') --parameters @common "appName=$AppName" `
+    "identityId=$($outputs.identityId.value)" 'authMode=oidc' "oidcIssuer=$OidcIssuer" `
+    "oidcAudience=$OidcAudience" "oidcJwksUrl=$OidcJwksUrl" `
+    "enableSemanticInference=$($EnableSemanticInference.IsPresent.ToString().ToLowerInvariant())" `
+    --query properties.outputs.baseUrl.value --output tsv
+$ready = $false
+for ($attempt = 0; $attempt -lt 12; $attempt++) {
+    try {
+        $readiness = Invoke-RestMethod -Uri "$base/health/ready" -TimeoutSec 12
+        if ($readiness.status -eq 'ready') { $ready = $true; break }
+    } catch {
+        if ($attempt -eq 11) { throw }
+    }
+    Start-Sleep -Seconds 5
+}
+if (-not $ready) { throw 'Deployed API did not pass readiness' }
+if ($EnableSemanticInference) {
+    $capabilities = Invoke-RestMethod -Uri "$base/health/capabilities" -TimeoutSec 12
+    if (-not $capabilities.semantic_inference) { throw 'Deployed models did not pass startup inference' }
+}
+$spec = Invoke-RestMethod -Uri "$base/openapi.json" -TimeoutSec 12
+if (-not $spec.paths.'/v2/workflows') { throw 'Deployed API is missing the v2 workflow contract' }
+try {
+    Invoke-RestMethod -Uri "$base/v2/workflows/$([guid]::NewGuid())" -TimeoutSec 12 | Out-Null
+    throw 'Unauthenticated access unexpectedly succeeded'
+} catch {
+    if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 401) { throw }
+}
+$base

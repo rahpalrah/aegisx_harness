@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AegisX · Runtime Console</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #101520; color: #ecf2ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  header, main { max-width: 980px; margin: auto; padding: 24px; }
+  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #33425b; }
+  a { color: #a7c7ff; }
+  h1 { font-size: clamp(2rem, 5vw, 3rem); margin: 0; }
+  h2 { margin: 0; font-size: 1.25rem; }
+  p { color: #bfcbde; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); }
+  section { padding: 20px; border-radius: 14px; border: 1px solid #33425b; background: #182235; }
+  form { display: grid; gap: 12px; margin-top: 12px; }
+  label { display: grid; gap: 4px; }
+  label.check { display: flex; align-items: center; gap: 8px; }
+  input, select, button { font: inherit; padding: 8px 10px; border: 1px solid #566984; border-radius: 6px; background: #101827; }
+  button { background: #a7c7ff; color: #101827; cursor: pointer; font-weight: 650; }
+  :focus-visible { outline: 3px solid #f4cc7a; outline-offset: 3px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #result { margin-top: 16px; }
+  #key { width: min(100%, 420px); }
+</style>
+<header><strong>AegisX</strong><nav aria-label="Resources"><a href="/workflows">Verified workflows</a> · <a href="/docs">API reference</a></nav></header>
+<main>
+  <h1>Runtime console</h1>
+  <p>Create a contract, propose actions, and inspect evidence from a simulated ITSM incident.</p>
+  <label>API bearer key <input id="key" type="password" autocomplete="off" required></label>
+  <p id="status" role="status">Ready</p>
+  <div class="grid">
+    <section>
+      <h2>Create a contract</h2>
+      <form id="create">
+        <label>Goal <input name="goal" value="Verify incident resolution" maxlength="500" required></label>
+        <label class="check"><input name="allow_resolution" type="checkbox"> Permit resolution</label>
+        <button>Create contract</button>
+      </form>
+    </section>
+    <section>
+      <h2>Submit an action</h2>
+      <form id="action">
+        <label>Contract ID <input name="contract" required></label>
+        <label>Action
+          <select name="action">
+            <option value="read_incident">Read incident</option>
+            <option value="resolve_incident">Resolve incident</option>
+            <option value="archive_incident">Archive incident</option>
+          </select>
+        </label>
+        <button>Submit proposal</button>
+        <button type="submit" value="evidence">Read evidence</button>
+      </form>
+    </section>
+  </div>
+  <section id="result"><h2>API response</h2><pre id="output">Awaiting a request.</pre></section>
+</main>
+<script type="module" src="/console.js"></script>
+</html>
