@@ -116,6 +116,16 @@ $base = Invoke-Azure deployment group create --resource-group $ResourceGroup --n
     "enableSemanticInference=$($EnableSemanticInference.IsPresent.ToString().ToLowerInvariant())" `
     "mcpUrl=$McpUrl" "mcpTokenSecretUri=$McpTokenSecretUri" "browserClientId=$BrowserClientId" `
     --query properties.outputs.baseUrl.value --output tsv
+# Ingress keeps serving the previous revision until the new one is ready; wait for it so the
+# checks below exercise the image just deployed, not the one it replaces.
+$latest = $null
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    $revisions = Invoke-Azure containerapp show -g $ResourceGroup -n $AppName `
+        --query '[properties.latestRevisionName, properties.latestReadyRevisionName]' --output tsv
+    if ($revisions.Count -eq 2 -and $revisions[0] -eq $revisions[1]) { $latest = $revisions[0]; break }
+    Start-Sleep -Seconds 10
+}
+if (-not $latest) { throw 'The new revision did not become ready within 10 minutes' }
 $ready = $false
 for ($attempt = 0; $attempt -lt 12; $attempt++) {
     try {
