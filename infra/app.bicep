@@ -9,6 +9,12 @@ param identityId string
 param databaseSecretUri string
 param apiKeySecretUri string = ''
 param reviewerKeySecretUri string = ''
+@description('Key Vault secret URI of the tenant-administration key (32+ random characters, distinct from other keys). Leave empty to disable the /admin API.')
+param adminKeySecretUri string = ''
+@description('Seconds before a proposal awaiting review expires (1 to 2592000).')
+@minValue(1)
+@maxValue(2592000)
+param pendingTtlSeconds int = 86400
 @allowed([
   'shared'
   'oidc'
@@ -70,6 +76,12 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
           keyVaultUrl: mcpTokenSecretUri
           identity: identityId
         }
+      ], empty(adminKeySecretUri) ? [] : [
+        {
+          name: 'admin-key'
+          keyVaultUrl: adminKeySecretUri
+          identity: identityId
+        }
       ])
     }
     template: {
@@ -118,6 +130,10 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'AEGISX_BROWSER_CLIENT_ID'
               value: browserClientId
             }
+            {
+              name: 'AEGISX_PENDING_TTL_SECONDS'
+              value: string(pendingTtlSeconds)
+            }
           ], authMode == 'shared' ? [
             {
               name: 'AEGISX_API_KEY'
@@ -131,6 +147,11 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
             {
               name: 'AEGISX_MCP_TOKEN'
               secretRef: 'mcp-token'
+            }
+          ], empty(adminKeySecretUri) ? [] : [
+            {
+              name: 'AEGISX_ADMIN_KEY'
+              secretRef: 'admin-key'
             }
           ])
           probes: [

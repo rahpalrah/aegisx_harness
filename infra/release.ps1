@@ -7,6 +7,12 @@ param(
     [Parameter(Mandatory)] [uri] $OidcIssuer,
     [Parameter(Mandatory)] [string] $OidcAudience,
     [Parameter(Mandatory)] [uri] $OidcJwksUrl,
+    [uri] $AdminKeySecretUri,
+    [ValidateRange(1, 2592000)] [int] $PendingTtlSeconds = 86400,
+    [switch] $SkipAnchor,
+    [switch] $VerifyAnchor,
+    [ValidateRange(1, 146000)] [int] $AnchorRetentionDays = 365,
+    [string] $AnchorJobName = 'aegisx-prod-anchor',
     [switch] $EnableSemanticInference,
     [string] $FoundationDeployment = 'aegisx-prod-foundation',
     [string] $AppName = 'aegisx-prod-api',
@@ -52,6 +58,14 @@ if ($DatabaseSecretUri.Host -ne "$vaultName.vault.azure.net" -or
     $databaseSecretName -notmatch '^[a-zA-Z0-9-]+$' -or $databaseSecretName -eq 'postgres-bootstrap-password') {
     throw 'Use a dedicated runtime database secret in the foundation vault'
 }
+$adminSecretName = $null
+if ($AdminKeySecretUri) {
+    $adminSecretName = ($AdminKeySecretUri.AbsolutePath -split '/')[2]
+    if ($AdminKeySecretUri.Scheme -ne 'https' -or $AdminKeySecretUri.Host -ne "$vaultName.vault.azure.net" -or
+        $adminSecretName -notmatch '^[a-zA-Z0-9-]+$' -or $adminSecretName -in @('postgres-bootstrap-password', $databaseSecretName)) {
+        throw 'Use a dedicated admin key secret in the foundation vault'
+    }
+}
 $runtimePrincipal = $outputs.identityPrincipalId.value
 $migrationPrincipal = $outputs.migrationIdentityPrincipalId.value
 foreach ($principal in @($runtimePrincipal, $migrationPrincipal)) {
@@ -59,6 +73,7 @@ foreach ($principal in @($runtimePrincipal, $migrationPrincipal)) {
     Grant-ResourceRole $principal 'Key Vault Secrets User' "$vault/secrets/$databaseSecretName"
 }
 Grant-ResourceRole $migrationPrincipal 'Key Vault Secrets User' "$vault/secrets/postgres-bootstrap-password"
+if ($adminSecretName) { Grant-ResourceRole $runtimePrincipal 'Key Vault Secrets User' "$vault/secrets/$adminSecretName" }
 
 $environment = $outputs.environmentId.value
 $location = Invoke-Azure resource show --ids $environment --query location --output tsv
@@ -84,7 +99,8 @@ if (-not $successful) { throw "Timed out waiting for migration $execution" }
 $base = Invoke-Azure deployment group create --resource-group $ResourceGroup --name "$AppName-release" `
     --template-file (Join-Path $PSScriptRoot 'app.bicep') --parameters @common "appName=$AppName" `
     "identityId=$($outputs.identityId.value)" 'authMode=oidc' "oidcIssuer=$OidcIssuer" `
-    "oidcAudience=$OidcAudience" "oidcJwksUrl=$OidcJwksUrl" `
+    "oidcAudience=$OidcAudience" "oidcJwksUrl=$OidcJwksUrl" "pendingTtlSeconds=$PendingTtlSeconds" `
+    "adminKeySecretUri=$(if ($AdminKeySecretUri) { $AdminKeySecretUri } else { '' })" `
     "enableSemanticInference=$($EnableSemanticInference.IsPresent.ToString().ToLowerInvariant())" `
     --query properties.outputs.baseUrl.value --output tsv
 $ready = $false
@@ -104,10 +120,40 @@ if ($EnableSemanticInference) {
 }
 $spec = Invoke-RestMethod -Uri "$base/openapi.json" -TimeoutSec 12
 if (-not $spec.paths.'/v2/workflows') { throw 'Deployed API is missing the v2 workflow contract' }
+foreach ($required in @('/v2/usage', '/admin/tenants', '/v2/workflows/{workflow_id}/anchor', '/v2/workflows/{workflow_id}/compensate')) {
+    if (-not $spec.paths.$required) { throw "Deployed API is missing $required" }
+}
+try {
+    Invoke-RestMethod -Uri "$base/admin/tenants" -TimeoutSec 12 | Out-Null
+    throw 'Unauthenticated admin access unexpectedly succeeded'
+} catch {
+    if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -notin @(401, 403)) { throw }
+}
 try {
     Invoke-RestMethod -Uri "$base/v2/workflows/$([guid]::NewGuid())" -TimeoutSec 12 | Out-Null
     throw 'Unauthenticated access unexpectedly succeeded'
 } catch {
     if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 401) { throw }
+}
+if (-not $SkipAnchor) {
+    Invoke-Azure deployment group create --resource-group $ResourceGroup --name "$AnchorJobName-release" `
+        --template-file (Join-Path $PSScriptRoot 'anchor.bicep') --parameters `
+        "environmentId=$environment" "location=$location" "image=$Image" "registryServer=$($registry.loginServer)" `
+        "databaseSecretUri=$DatabaseSecretUri" "identityId=$($outputs.identityId.value)" `
+        "jobName=$AnchorJobName" "retentionDays=$AnchorRetentionDays" --output none
+    if ($VerifyAnchor) {
+        # Role assignments can take minutes to propagate, so this is opt-in rather than a release gate.
+        $anchorRun = Invoke-Azure containerapp job start --resource-group $ResourceGroup --name $AnchorJobName `
+            --query name --output tsv
+        $anchored = $false
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            $anchorStatus = Invoke-Azure containerapp job execution show -g $ResourceGroup -n $AnchorJobName `
+                --job-execution-name $anchorRun --query properties.status --output tsv
+            if ($anchorStatus -eq 'Succeeded') { $anchored = $true; break }
+            if ($anchorStatus -in @('Failed', 'Stopped', 'Degraded')) { throw "Anchor job ended with status $anchorStatus" }
+            Start-Sleep -Seconds 5
+        }
+        if (-not $anchored) { throw "Timed out waiting for anchor job $anchorRun" }
+    }
 }
 $base

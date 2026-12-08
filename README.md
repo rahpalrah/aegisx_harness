@@ -9,18 +9,23 @@ From this directory in PowerShell, generate a local key and start the services.
 ```powershell
 $env:AEGISX_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
 $env:AEGISX_REVIEWER_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:AEGISX_ADMIN_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
 docker compose up --build --wait
 python tests/smoke.py
 ```
 
 Open [verified workflows](http://127.0.0.1:8000/workflows), [the original runtime console](http://127.0.0.1:8000/) or [the API reference](http://127.0.0.1:8000/docs). Use the operator key to create workflows and submit proposals. Use the separate reviewer key to load and decide a pending proposal. Use the same keys across local restarts if integrations already have them.
 
-An existing Compose database initialized before the workflow migration needs a one-time upgrade. Start the database and apply the migration before starting the API.
+Set `AEGISX_PORT` to publish the API on a port other than 8000. Compose applies `db/*.sql` only when it creates a new database volume. An existing Compose database needs the missing migrations applied once, in order, before the API starts (or recreate it with `docker compose down --volumes`).
 
 ```powershell
 docker compose up --wait db
-Get-Content -Raw db/002_workflows.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U aegisx -d aegisx
+foreach ($file in 'db/003_tenancy.sql', 'db/004_recovery.sql', 'db/005_anchors.sql') {
+  Get-Content -Raw $file | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U aegisx -d aegisx
+}
 ```
+
+Run the test suites against a running stack, in this order: `python tests/smoke.py`, `docker compose exec -T api python - < tests/identity_mcp.py`, then `python tests/tenancy.py`, `tests/recovery.py`, `tests/anchoring.py` and `tests/fault_suite.py`. The last four need `AEGISX_API_KEY`, `AEGISX_REVIEWER_KEY` and `AEGISX_ADMIN_KEY` in the environment, plus `AEGISX_BASE_URL` when the port is not 8000. They also use `docker compose exec` to inject faults, so run them on the host that runs the stack.
 
 ## Integrate over HTTP
 
@@ -61,11 +66,63 @@ Invoke-RestMethod -Uri "$path/evidence" -Headers $headers
 | Compare candidate text against the stored objective | `POST /v2/workflows/{id}/semantic-check` | Operator |
 | Evaluate a hypothetical action without changing the workflow | `POST /v2/workflows/{id}/shadow-proposals` | Operator |
 | End an active or paused workflow | `POST /v2/workflows/{id}/terminate` | Operator |
+| Reopen the incident when the intent lists `reopen_incident` | `POST /v2/workflows/{id}/compensate` | Operator |
+| Read the anchor proof covering the workflow's evidence | `GET /v2/workflows/{id}/anchor` | Operator |
+| Read the calling tenant's usage for a month | `GET /v2/usage?month=YYYY-MM` | Operator |
 | Read hash-linked events in revision order | `GET /v2/workflows/{id}/events?after=0` | Operator |
 
 Each command after creation carries a UUID `request_id` and the current `expected_revision`. A retry should resend the exact command. If the workflow moves while the operator or reviewer is deciding, the stale command returns HTTP 409. A review must cite the pending proposal's request ID as `proposal_id`. An explicitly authorized resolution pauses for review and stays open until approval. Rejection or termination discards the pending proposal. An authorization denial includes its reason in the evidence record, and the context endpoint can identify prerequisite read-only goals that remain available. The API retains workflow state for resumption across process restarts.
 
 The evidence chain starts at the contract hash. To verify an event, serialize an object with `revision`, `previous_hash`, and `payload` as compact JSON with sorted keys and ASCII escapes. Hash the UTF-8 bytes using SHA-256. Check every link and compare the final revision to the workflow snapshot. The chain needs an external trust anchor to protect against a privileged writer replacing the full history.
+
+### Tenants, API keys and rate limits
+
+Each customer is a tenant. Every contract, workflow, event and decision row carries its `tenant_id`, and every query filters on it. A request for another tenant's object returns HTTP 404, the same as a missing object. Rows created before tenancy belong to the `default` tenant. The shared operator and reviewer keys and OIDC callers resolve to it, so existing integrations are unchanged. An OIDC caller from a Microsoft Entra issuer maps to the tenant whose `oidc_tenant_id` equals the token's `tid` claim, otherwise to `default`.
+
+**Onboarding.** An AegisX administrator holds `AEGISX_ADMIN_KEY`, a separate secret of at least 32 characters that differs from the other keys. Without it the admin API returns 503. The admin routes are tagged `Admin` in OpenAPI and are meant for the operator of the deployment, not for customers.
+
+```powershell
+$admin = @{ Authorization = "Bearer $env:AEGISX_ADMIN_KEY" }
+$tenant = Invoke-RestMethod -Method Post -Uri "$base/admin/tenants" -Headers $admin -ContentType 'application/json' `
+  -Body (@{ name = 'acme'; rate_limit_per_minute = 120 } | ConvertTo-Json)
+$operator = Invoke-RestMethod -Method Post -Uri "$base/admin/tenants/$($tenant.id)/keys" -Headers $admin `
+  -ContentType 'application/json' -Body '{"role":"operator"}'
+$reviewer = Invoke-RestMethod -Method Post -Uri "$base/admin/tenants/$($tenant.id)/keys" -Headers $admin `
+  -ContentType 'application/json' -Body '{"role":"reviewer"}'
+```
+
+Other admin operations are `GET /admin/tenants`, `GET` and `PATCH /admin/tenants/{id}` (to change `rate_limit_per_minute` or set `status` to `suspended`), `GET /admin/tenants/{id}/keys`, and `DELETE /admin/tenants/{id}/keys/{key_id}` to revoke a key.
+
+**Keys.** A key looks like `agx_<8-character prefix>_<secret>`. The response that creates it is the only time the full key is shown. The database keeps the key's SHA-256 digest and the prefix, so a lost key must be revoked and replaced. Send it as `Authorization: Bearer <key>` on any `/v1` or `/v2` call. A key has the role `operator` or `reviewer` and is accepted only on endpoints for that role, so separation of duties works as with the shared keys. A tenant key's actor in events is `key:<prefix>`. Keys work in `shared` and `oidc` modes. `last_used_at` is refreshed at most once a minute.
+
+**Rate limits.** Each tenant has a per-minute limit, 120 by default and set per tenant. It is a fixed one-minute window counted in PostgreSQL, so it holds across replicas. Past the limit the API returns HTTP 429 with a `Retry-After` header in seconds. Requests rejected for authentication do not use the tenant's budget. The `default` tenant's limit is 6000 per minute. Back off on 429 and retry after the stated delay. A suspended tenant gets HTTP 403.
+
+**Usage.** `GET /v2/usage` returns, for a UTC calendar month, the admitted requests, workflows created, events recorded and the tenant's limit. Requests are counted from the rate-limit windows, so they include requests that were then refused with 429.
+
+### Pending proposal expiry and compensation
+
+A resolution proposal waits for a reviewer for at most `AEGISX_PENDING_TTL_SECONDS` (default 86400, allowed 1 to 2592000; Bicep parameter `pendingTtlSeconds`). Expiry is lazy. The next request that touches the workflow records a hash-chained `expiry` event (outcome `expired`, actor `system:ttl`) in its own committed transaction and returns the workflow to `active`. A reviewer who approves after the deadline gets HTTP 409 and nothing runs. Resubmit the proposal at the new revision. `pending_expires_at` appears on the workflow.
+
+`POST /v2/workflows/{id}/compensate` follows the command convention (`request_id`, `expected_revision`). It works only when the intent lists `"compensations": ["reopen_incident"]` (HTTP 403 otherwise) and only when the incident is resolved and no proposal awaits review. It records a `compensation` event and reopens the AegisX incident record. It is not a rollback. The earlier resolution event stays in the evidence, and anything the resolution caused outside AegisX is untouched.
+
+### Evidence anchoring
+
+The hash chain alone cannot protect against a privileged writer who rewrites a whole history. `python -m app.anchor` closes that gap. Each run checks the anchor chain in the database and the newest published blob, then takes the head of every workflow that changed since its last anchored revision and builds a Merkle tree over `(workflow_id, revision, event_hash)`. It writes one blob (`anchors/<sequence>.json`: sequence, previous anchor hash, Merkle root, leaf count, anchor hash) to the sink and records it in `anchors`. A run with no changes writes nothing. The run exits non-zero on any mismatch.
+
+Choose a sink with exactly one of these settings. The sink never overwrites a blob.
+
+| Variable | Sink |
+| --- | --- |
+| `AEGISX_ANCHOR_DIR` | A local directory (tests and single-host evaluation) |
+| `AEGISX_ANCHOR_ACCOUNT_URL` and `AEGISX_ANCHOR_CONTAINER` (default `anchors`) | Azure Blob Storage through `DefaultAzureCredential` |
+
+`GET /v2/workflows/{id}/anchor` returns the newest anchor that covers the workflow: its sequence, anchor hash, previous anchor hash and Merkle root, the covered `revision` and `event_hash`, and the Merkle path. `covers_current_revision` is false when events were added after that anchor. To verify, fetch the events and check the chain as described above, confirm the covered event's hash, compute the leaf as SHA-256 of byte `0x00` followed by the compact sorted-key JSON of `{"event_hash", "revision", "workflow_id"}`, fold the path (each node is SHA-256 of byte `0x01` followed by the left then right hash), and compare the result with the root in the blob you read yourself from the immutable container. An odd node at the end of a level moves up unchanged. The path contains no identifier of another tenant.
+
+`infra/anchor.bicep` creates the storage account (shared-key access off, TLS 1.2, no public blob access, public network endpoint on with RBAC only), the container, a time-based retention policy (365 days by default, created unlocked) and an hourly Container Apps job that runs `python -m app.anchor` as the runtime identity with Storage Blob Data Contributor on that container. Lock the policy when its period is final. This cannot be undone: `az storage container immutability-policy lock`. The anchor blobs hold only hashes.
+
+### Fault-injection suite
+
+`python tests/fault_suite.py [--seed N] [--output report.json]` injects deterministic faults into the local stack and prints a JSON report with passed, failed, skipped and total counts per class. The plan names classes F02, F05, F06, F07, F09, F10, F11 and F12 without defining them, so the suite defines them by what the API can exercise: duplicate and replayed commands (F02), stale state and concurrent writers (F05), prohibited actions (F06), goal ordering (F07), connector outage (F09), approval-gate bypass and stale approvals (F10), evidence tampering (F11), and credential, tenant and quota abuse (F12). A case passes when the system contained the fault. These counts measure only the listed cases and are not a detection rate. Calibrating thresholds on EnterpriseOps-Gym needs model API keys and is not part of this suite.
 
 ### Individual identity
 
@@ -135,11 +192,19 @@ For individual identity in Azure, pass `authMode=oidc` with `oidcIssuer`, `oidcA
 
 Deploy `infra/foundation.bicep` with a secure PostgreSQL bootstrap password. The foundation creates a VNet-integrated Container Apps environment, a private PostgreSQL server and database, a Key Vault, and distinct runtime and migration identities. Store a DSN for `aegisx_runtime` with a new password and verified TLS in Key Vault using `infra/runtime-secret.bicep`. Build the Docker image in your registry and resolve its digest. Configure a tenant-specific Entra application registration with v2 access tokens and assign the operator and reviewer roles to the intended principals.
 
-Run `infra/release.ps1` with the resource group, registry, image digest, runtime secret URI, issuer, audience, and JWKS URL. It grants access to the named secrets, runs the private migration job, waits for success, deploys the OIDC-only API, and checks its readiness endpoint. The migration uses a checksum journal and a database transaction lock on a fresh production database. An older database already initialized outside the migration runner needs its migration history reconciled before running this job.
+Generate a random admin key of at least 32 characters that differs from every other key, and store it as its own secret in the foundation vault. Pass its URI as `-AdminKeySecretUri` to enable the admin API.
 
-Set `AEGISX_BASE_URL` and run `python tests/deployment_smoke.py` to check the deployed ingress, workflow console, API schema, and token rejection. Set `AEGISX_OPERATOR_TOKEN` and `AEGISX_REVIEWER_TOKEN` to tokens from distinct authorized identities to run the authenticated synthetic workflow as part of the same check.
+Run `infra/release.ps1` with the resource group, registry, image digest, runtime secret URI, issuer, audience, and JWKS URL. Add `-AdminKeySecretUri`, `-PendingTtlSeconds`, `-AnchorRetentionDays`, `-SkipAnchor` and `-VerifyAnchor` as needed. It grants access to the named secrets, runs the private migration job, waits for success, deploys the OIDC-only API, checks its readiness and the new endpoints, then deploys the anchor storage and hourly anchor job from `infra/anchor.bicep`. `-VerifyAnchor` also starts the job once and requires success. It is opt-in because a new role assignment can take minutes to apply. The migration uses a checksum journal and a database transaction lock on a fresh production database. An older database already initialized outside the migration runner needs its migration history reconciled before running this job.
+
+Set `AEGISX_BASE_URL` and run `python tests/deployment_smoke.py` to check the deployed ingress, workflow console, API schema, and token rejection. Set `AEGISX_ADMIN_KEY` as well to onboard two throwaway tenants and check key authentication and isolation. The test revokes their keys and suspends them afterwards, because tenants cannot be deleted. Set `AEGISX_OPERATOR_TOKEN` and `AEGISX_REVIEWER_TOKEN` to tokens from distinct authorized identities to run the authenticated synthetic workflow as part of the same check.
 
 For browser sign-in, register a single-page app with the production `/workflows` redirect URI and authorize it for the API's delegated `access_as_user` scope. Pass its application ID as `browserClientId`. The console uses Microsoft Entra authorization code flow with PKCE. The API still enforces separate operator and reviewer app roles. [Microsoft authentication flows](https://learn.microsoft.com/en-us/entra/msal/msal-authentication-flows)
+
+### GitHub Actions
+
+`.github/workflows/ci.yml` validates every Bicep template, then starts the Compose stack and runs the smoke, identity, tenancy, recovery, anchoring and fault suites. It uploads the fault report. `.github/workflows/deploy.yml` runs that workflow first. It then runs on every push to `main` and on manual dispatch. It signs in with `azure/login` using OIDC, builds the image with `az acr build` tagged with the commit SHA, resolves the digest, runs `infra/release.ps1` and then `tests/deployment_smoke.py`.
+
+Set these as variables on a GitHub environment named `production`: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_ACR_NAME`, `AEGISX_DATABASE_SECRET_URI`, `AEGISX_ADMIN_KEY_SECRET_URI`, `AEGISX_OIDC_ISSUER`, `AEGISX_OIDC_AUDIENCE` and `AEGISX_OIDC_JWKS_URL`. None is a secret. Create an Entra app registration or user-assigned identity with a federated credential for subject `repo:<owner>/<repo>:environment:production`. It needs Contributor on the resource group, permission to create role assignments there (for example User Access Administrator), `AcrPush` on the registry, and Key Vault Secrets User on the admin key secret.
 
 `infra/monitoring.bicep` provisions Azure Monitor metrics alerts for HTTP 5xx responses, restart count, and average response latency. The default thresholds are initial values. Pass an approved `actionGroupId` for notifications.
 
@@ -155,6 +220,6 @@ erDiagram
 
 The incident row lock serializes operations per contract. Policy decisions, synthetic state changes, and evidence commit in one database transaction. The verifier reads the resulting database state independently of any proposed action's success claim. A contract version of 1 is fixed at creation in this slice.
 
-The pilot assumes one trusted integration group per deployment and uses separate shared keys for operators and reviewers. In v2, policy checks are derived from explicit goal bindings, permissions, completed prerequisites, and the current workflow revision. Z3 checks whether these constraints hold together. Goal instructions are retained as context. The simulator executes registered incident actions and evaluates their postconditions against PostgreSQL.
+Each tenant's callers are trusted with that tenant's data only. The shared keys map to the `default` tenant and keep separate operator and reviewer roles. In v2, policy checks are derived from explicit goal bindings, permissions, completed prerequisites, and the current workflow revision. Z3 checks whether these constraints hold together. Goal instructions are retained as context. The simulator executes registered incident actions and evaluates their postconditions against PostgreSQL.
 
-Production milestones include deployment against real identity and ITSM services, tenant isolation, semantic score calibration, the existing injection-detector integration, durable distributed recovery and compensation, independent evidence anchoring, and full agent evaluation in EnterpriseOps-Gym. The current JavaScript console exercises the API workflow.
+Tenant isolation, pending-proposal expiry, explicit compensation and independent evidence anchoring are implemented. Remaining production milestones include deployment against real identity and ITSM services, semantic score calibration, the existing injection-detector integration, durable distributed recovery, and full agent evaluation in EnterpriseOps-Gym. The current JavaScript console exercises the API workflow.

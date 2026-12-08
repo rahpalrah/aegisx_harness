@@ -1,0 +1,96 @@
+name: Deploy to Azure
+# Runs on every push to main and on manual dispatch. Authenticates to Azure with GitHub OIDC
+# federated credentials; no Azure secret is stored in GitHub.
+on:
+  workflow_dispatch:
+    inputs:
+      enable_semantic_inference:
+        description: Deploy with the optional semantic inference models
+        type: boolean
+        default: false
+      verify_anchor:
+        description: Run the anchor job once and require success
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+permissions:
+  id-token: write
+  contents: read
+concurrency:
+  group: aegisx-production-deploy
+  cancel-in-progress: false
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build the image in Azure Container Registry
+        run: |
+          az acr build --registry "$ACR_NAME" --image "aegisx:${GITHUB_SHA}" --file Dockerfile .
+      - name: Resolve the immutable image digest
+        id: image
+        run: |
+          digest=$(az acr repository show --name "$ACR_NAME" --image "aegisx:${GITHUB_SHA}" --query digest --output tsv)
+          server=$(az acr show --name "$ACR_NAME" --query loginServer --output tsv)
+          case "$digest" in sha256:*) ;; *) echo "Unexpected digest: $digest" >&2; exit 1 ;; esac
+          echo "reference=${server}/aegisx@${digest}" >> "$GITHUB_OUTPUT"
+      - name: Migrate and release
+        id: release
+        shell: pwsh
+        env:
+          IMAGE: ${{ steps.image.outputs.reference }}
+          DATABASE_SECRET_URI: ${{ vars.AEGISX_DATABASE_SECRET_URI }}
+          ADMIN_KEY_SECRET_URI: ${{ vars.AEGISX_ADMIN_KEY_SECRET_URI }}
+          OIDC_ISSUER: ${{ vars.AEGISX_OIDC_ISSUER }}
+          OIDC_AUDIENCE: ${{ vars.AEGISX_OIDC_AUDIENCE }}
+          OIDC_JWKS_URL: ${{ vars.AEGISX_OIDC_JWKS_URL }}
+          SEMANTIC: ${{ inputs.enable_semantic_inference }}
+          VERIFY_ANCHOR: ${{ inputs.verify_anchor }}
+        run: |
+          $parameters = @{
+            ResourceGroup = $env:RESOURCE_GROUP
+            RegistryName = $env:ACR_NAME
+            Image = $env:IMAGE
+            DatabaseSecretUri = $env:DATABASE_SECRET_URI
+            OidcIssuer = $env:OIDC_ISSUER
+            OidcAudience = $env:OIDC_AUDIENCE
+            OidcJwksUrl = $env:OIDC_JWKS_URL
+          }
+          if ($env:ADMIN_KEY_SECRET_URI) { $parameters.AdminKeySecretUri = $env:ADMIN_KEY_SECRET_URI }
+          if ($env:SEMANTIC -eq 'true') { $parameters.EnableSemanticInference = $true }
+          if ($env:VERIFY_ANCHOR -eq 'true') { $parameters.VerifyAnchor = $true }
+          $base = & ./infra/release.ps1 @parameters | Select-Object -Last 1
+          if (-not $base) { throw 'release.ps1 did not return a base URL' }
+          "base_url=$base" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Read the admin key for the tenant smoke test
+        id: admin
+        env:
+          ADMIN_KEY_SECRET_URI: ${{ vars.AEGISX_ADMIN_KEY_SECRET_URI }}
+        run: |
+          if [ -n "$ADMIN_KEY_SECRET_URI" ]; then
+            key=$(az keyvault secret show --id "$ADMIN_KEY_SECRET_URI" --query value --output tsv)
+            echo "::add-mask::$key"
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Deployment smoke test
+        env:
+          AEGISX_BASE_URL: ${{ steps.release.outputs.base_url }}
+          AEGISX_ADMIN_KEY: ${{ steps.admin.outputs.key }}
+        run: python3 tests/deployment_smoke.py

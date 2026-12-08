@@ -15,12 +15,12 @@ def main():
         raise ValueError("Deployment checks require HTTPS outside loopback")
     open_request = build_opener(ProxyHandler({})).open if local else urlopen
 
-    def call(path, *, expected=200, body=None, token=None, decode=True):
+    def call(path, *, expected=200, body=None, token=None, decode=True, method=None):
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         data = None if body is None else json.dumps(body).encode()
-        request = Request(base + path, data, headers)
+        request = Request(base + path, data, headers, method=method)
         try:
             response = open_request(request, timeout=15)
         except HTTPError as error:
@@ -30,17 +30,54 @@ def main():
             return None
         with response:
             assert response.status == expected, (path, response.status)
-            return json.load(response) if decode else None
+            return json.load(response) if decode and expected != 204 else None
 
     assert call("/health/live")["status"] == "ok"
     assert call("/health/ready")["status"] == "ready"
     call("/docs", decode=False)
     call("/workflows", decode=False)
-    assert "/v2/workflows/{workflow_id}/reviews" in call("/openapi.json")["paths"]
+    paths = call("/openapi.json")["paths"]
+    for required in ("/v2/workflows/{workflow_id}/reviews", "/v2/usage", "/admin/tenants",
+                     "/v2/workflows/{workflow_id}/anchor", "/v2/workflows/{workflow_id}/compensate"):
+        assert required in paths, required
     sentinel = "/v2/workflows/" + str(uuid4())
     call(sentinel, expected=401)
     call(sentinel, expected=401, token="invalid-test-token")
+    for admin_path in ("/admin/tenants",):
+        status = None
+        try:
+            call(admin_path, expected=401)
+        except HTTPError as error:
+            status = error.code
+        assert status in (None, 403), status
     print("Ingress, readiness, API contract, and authentication rejection passed")
+
+    admin = os.getenv("AEGISX_ADMIN_KEY")
+    if admin:
+        tenant = call("/admin/tenants", expected=201, token=admin,
+                      body={"name": "smoke-" + uuid4().hex[:10], "rate_limit_per_minute": 60})
+        keys = {role: call(f"/admin/tenants/{tenant['id']}/keys", expected=201, token=admin,
+                           body={"role": role}) for role in ("operator", "reviewer")}
+        other = call("/admin/tenants", expected=201, token=admin, body={"name": "smoke-" + uuid4().hex[:10]})
+        other_key = call(f"/admin/tenants/{other['id']}/keys", expected=201, token=admin,
+                         body={"role": "operator"})
+        try:
+            created = call("/v2/workflows", expected=201, token=keys["operator"]["key"], body={
+                "objective": "Tenant smoke test", "allow_resolution": True,
+                "goals": [{"id": "resolve", "instruction": "Resolve", "action": "resolve_incident"}]})
+            path = "/v2/workflows/" + created["id"]
+            assert call(path, token=keys["operator"]["key"])["id"] == created["id"]
+            call(path, expected=404, token=other_key["key"])
+            assert call("/v2/usage", token=keys["operator"]["key"])["workflows_created"] == 1
+        finally:
+            for tenant_id, issued in ((tenant["id"], list(keys.values())), (other["id"], [other_key])):
+                for issued_key in issued:
+                    call(f"/admin/tenants/{tenant_id}/keys/{issued_key['id']}", expected=204, token=admin,
+                         method="DELETE")
+                call(f"/admin/tenants/{tenant_id}", token=admin, method="PATCH", body={"status": "suspended"})
+        print("Tenant onboarding, key authentication, isolation, and usage passed")
+    else:
+        print("Tenant smoke skipped. Set AEGISX_ADMIN_KEY to exercise it.")
 
     operator = os.getenv("AEGISX_OPERATOR_TOKEN")
     reviewer = os.getenv("AEGISX_REVIEWER_TOKEN")
