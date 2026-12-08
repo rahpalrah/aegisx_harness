@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.integrity import Goal, Intent, constraint_failure, dependencies, digest
+from app.anchor import merkle_path, merkle_root
 from app.incident_mcp import ObservationUnavailable, observe_incident
 from app.runtime import Principal, authorize, authorize_reviewer, connect
 from app.semantic import inference_slot, signals
@@ -51,6 +52,13 @@ class Event(BaseModel):
     previous_hash: str
     event_hash: str
     payload: dict
+
+
+class AnchorProof(BaseModel):
+    entry: dict
+    covers_current_revision: bool
+    anchor: dict
+    proof: dict
 
 
 class Workflow(BaseModel):
@@ -485,3 +493,36 @@ def compensate(workflow_id: UUID, command: Command, principal: OperatorActor):
             conn, row, command, "compensation", "compensated", "incident_reopened", actor=actor,
             extra={"compensation": "reopen_incident", "limitations": COMPENSATION_LIMITATIONS},
         )
+
+
+@router.get("/{workflow_id}/anchor", response_model=AnchorProof)
+def anchor_proof(workflow_id: UUID, principal: OperatorActor):
+    """Return the latest anchor covering this workflow with a Merkle inclusion proof."""
+    with connect() as conn:
+        row = load(conn, workflow_id, principal.tenant_id)
+        entry = conn.execute(
+            """SELECT e.anchor_id, e.leaf_index, e.revision, e.event_hash, e.leaf_hash,
+                      a.sequence, a.previous_anchor_hash, a.merkle_root, a.leaf_count, a.anchor_hash,
+                      a.sink, a.location, a.created_at
+               FROM aegisx.anchor_entries e JOIN aegisx.anchors a ON a.id = e.anchor_id
+               WHERE e.workflow_id = %s AND e.tenant_id = %s
+               ORDER BY e.revision DESC, a.sequence DESC LIMIT 1""",
+            (workflow_id, principal.tenant_id),
+        ).fetchone()
+        if entry is None:
+            raise HTTPException(404, "No anchor covers this workflow yet")
+        leaves = [item["leaf_hash"] for item in conn.execute(
+            "SELECT leaf_hash FROM aegisx.anchor_entries WHERE anchor_id = %s ORDER BY leaf_index",
+            (entry["anchor_id"],),
+        ).fetchall()]
+    if len(leaves) != entry["leaf_count"] or merkle_root(leaves) != entry["merkle_root"] \
+            or leaves[entry["leaf_index"]] != entry["leaf_hash"]:
+        raise HTTPException(503, "Anchor integrity check failed")
+    return AnchorProof(
+        entry={"workflow_id": str(workflow_id), "revision": entry["revision"], "event_hash": entry["event_hash"]},
+        covers_current_revision=entry["revision"] == row["revision"],
+        anchor={key: (value.isoformat() if key == "created_at" else value) for key, value in entry.items()
+                if key in {"sequence", "previous_anchor_hash", "merkle_root", "leaf_count", "anchor_hash",
+                           "sink", "location", "created_at"}},
+        proof={"leaf_hash": entry["leaf_hash"], "path": merkle_path(leaves, entry["leaf_index"])},
+    )

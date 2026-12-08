@@ -48,6 +48,7 @@ def migrate():
             """GRANT SELECT, INSERT ON aegisx.contracts, aegisx.incidents, aegisx.decisions,
                aegisx.workflows, aegisx.workflow_events TO aegisx_runtime"""
         )
+        conn.execute("GRANT SELECT, INSERT ON aegisx.anchors, aegisx.anchor_entries TO aegisx_runtime")
         conn.execute("GRANT SELECT ON aegisx.tenants TO aegisx_runtime")
         conn.execute("GRANT INSERT ON aegisx.tenants, aegisx.api_keys TO aegisx_runtime")
         conn.execute("GRANT SELECT, INSERT, UPDATE ON aegisx.rate_limit_windows TO aegisx_runtime")

@@ -11,6 +11,7 @@ services:
       - ./db/002_workflows.sql:/docker-entrypoint-initdb.d/002_workflows.sql:ro
       - ./db/003_tenancy.sql:/docker-entrypoint-initdb.d/003_tenancy.sql:ro
       - ./db/004_recovery.sql:/docker-entrypoint-initdb.d/004_recovery.sql:ro
+      - ./db/005_anchors.sql:/docker-entrypoint-initdb.d/005_anchors.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aegisx", "-d", "aegisx"]
       interval: 2s
