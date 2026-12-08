@@ -17,6 +17,9 @@ param(
     [ValidateRange(1, 146000)] [int] $AnchorRetentionDays = 365,
     [string] $AnchorJobName = 'aegisx-prod-anchor',
     [switch] $EnableSemanticInference,
+    [string] $McpUrl = '',
+    [string] $McpTokenSecretUri = '',
+    [string] $BrowserClientId = '',
     [string] $FoundationDeployment = 'aegisx-prod-foundation',
     [string] $AppName = 'aegisx-prod-api',
     [string] $JobName = 'aegisx-prod-migrate'
@@ -111,6 +114,7 @@ $base = Invoke-Azure deployment group create --resource-group $ResourceGroup --n
     "aoaiJudgeDeployment=$AoaiJudgeDeployment" `
     "adminKeySecretUri=$(if ($AdminKeySecretUri) { $AdminKeySecretUri } else { '' })" `
     "enableSemanticInference=$($EnableSemanticInference.IsPresent.ToString().ToLowerInvariant())" `
+    "mcpUrl=$McpUrl" "mcpTokenSecretUri=$McpTokenSecretUri" "browserClientId=$BrowserClientId" `
     --query properties.outputs.baseUrl.value --output tsv
 $ready = $false
 for ($attempt = 0; $attempt -lt 12; $attempt++) {

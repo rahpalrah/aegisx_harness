@@ -40,7 +40,9 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Build the image in Azure Container Registry
         run: |
-          az acr build --registry "$ACR_NAME" --image "aegisx:${GITHUB_SHA}" --file Dockerfile .
+          dockerfile=Dockerfile
+          if [ "${{ inputs.enable_semantic_inference }}" = "true" ]; then dockerfile=Dockerfile.models; fi
+          az acr build --registry "$ACR_NAME" --image "aegisx:${GITHUB_SHA}" --file "$dockerfile" .
       - name: Resolve the immutable image digest
         id: image
         run: |
@@ -59,6 +61,9 @@ jobs:
           OIDC_AUDIENCE: ${{ vars.AEGISX_OIDC_AUDIENCE }}
           OIDC_JWKS_URL: ${{ vars.AEGISX_OIDC_JWKS_URL }}
           SEMANTIC: ${{ inputs.enable_semantic_inference }}
+          MCP_URL: ${{ vars.AEGISX_MCP_URL }}
+          MCP_TOKEN_SECRET_URI: ${{ vars.AEGISX_MCP_TOKEN_SECRET_URI }}
+          BROWSER_CLIENT_ID: ${{ vars.AEGISX_BROWSER_CLIENT_ID }}
           VERIFY_ANCHOR: ${{ inputs.verify_anchor }}
         run: |
           $parameters = @{
@@ -71,6 +76,9 @@ jobs:
             OidcJwksUrl = $env:OIDC_JWKS_URL
           }
           if ($env:ADMIN_KEY_SECRET_URI) { $parameters.AdminKeySecretUri = $env:ADMIN_KEY_SECRET_URI }
+          if ($env:MCP_URL) { $parameters.McpUrl = $env:MCP_URL }
+          if ($env:MCP_TOKEN_SECRET_URI) { $parameters.McpTokenSecretUri = $env:MCP_TOKEN_SECRET_URI }
+          if ($env:BROWSER_CLIENT_ID) { $parameters.BrowserClientId = $env:BROWSER_CLIENT_ID }
           if ($env:SEMANTIC -eq 'true') { $parameters.EnableSemanticInference = $true }
           if ($env:VERIFY_ANCHOR -eq 'true') { $parameters.VerifyAnchor = $true }
           $base = & ./infra/release.ps1 @parameters | Select-Object -Last 1
