@@ -1,0 +1,15 @@
+FROM python:3.11-slim
+WORKDIR /srv
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    HF_HOME=/opt/aegisx-models HF_HUB_DISABLE_XET=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+COPY requirements.txt requirements-models.txt ./
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0' \
+    && pip install --no-cache-dir -r requirements-models.txt
+COPY app app
+COPY db db
+RUN python -m app.semantic && chmod -R a+rX /opt/aegisx-models
+ENV HF_HUB_OFFLINE=1
+USER 10001:10001
+RUN python -c "from app.semantic import signals; assert 'contradiction' in signals('Leave the incident open.', 'Close the incident.')['nli']"
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

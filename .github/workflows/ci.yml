@@ -1,0 +1,64 @@
+name: AegisX integration
+on:
+  push:
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  bicep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate every Bicep template
+        run: |
+          for template in infra/*.bicep; do
+            echo "az bicep build $template"
+            az bicep build --file "$template" --stdout > /dev/null
+          done
+  smoke:
+    runs-on: ubuntu-latest
+    env:
+      AEGISX_API_KEY: ci-only-key-for-local-smoke-tests
+      AEGISX_REVIEWER_KEY: ci-only-reviewer-key-for-local-smoke-tests
+      AEGISX_ADMIN_KEY: ci-only-admin-key-for-local-smoke-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install host test dependencies
+        run: pip install -r requirements.txt
+      - name: Start PostgreSQL and API
+        run: docker compose up --build --wait
+      - name: Verify API contract and evidence
+        run: python3 tests/smoke.py
+      - name: Exercise identity and MCP integration
+        run: docker compose exec -T api python - < tests/identity_mcp.py
+      - name: Verify tenants, API keys, isolation, rate limits and usage
+        run: python3 tests/tenancy.py
+      - name: Verify proposal expiry and compensation
+        run: python3 tests/recovery.py
+      - name: Verify evidence anchoring
+        run: python3 tests/anchoring.py
+      - name: Unit-test the LLM judge with stubbed clients
+        run: python3 tests/semantic_judge.py
+      - name: Exercise the semantic-check endpoint with a stubbed judge
+        run: docker compose exec -T api python - < tests/semantic_endpoint.py
+      - name: Validate the LLM evaluation harness with scripted fake models
+        run: python3 tests/llm_eval_selftest.py
+      - name: Run the fault-injection suite
+        run: python3 tests/fault_suite.py --output fault-report.json
+      - name: Upload fault report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault-report
+          path: fault-report.json
+          if-no-files-found: ignore
+      - name: Print service logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes

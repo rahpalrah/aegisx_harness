@@ -1,0 +1,4 @@
+ARG MODEL_BASE
+FROM ${MODEL_BASE}
+COPY app app
+COPY db db

@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: aegisx
+      POSTGRES_PASSWORD: local-aegisx
+      POSTGRES_DB: aegisx
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./db/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
+      - ./db/002_workflows.sql:/docker-entrypoint-initdb.d/002_workflows.sql:ro
+      - ./db/003_tenancy.sql:/docker-entrypoint-initdb.d/003_tenancy.sql:ro
+      - ./db/004_recovery.sql:/docker-entrypoint-initdb.d/004_recovery.sql:ro
+      - ./db/005_anchors.sql:/docker-entrypoint-initdb.d/005_anchors.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aegisx", "-d", "aegisx"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://aegisx:local-aegisx@db/aegisx
+      AEGISX_API_KEY: ${AEGISX_API_KEY:-}
+      AEGISX_REVIEWER_KEY: ${AEGISX_REVIEWER_KEY:-}
+      AEGISX_PENDING_TTL_SECONDS: ${AEGISX_PENDING_TTL_SECONDS:-86400}
+      AEGISX_AOAI_ENDPOINT: ${AEGISX_AOAI_ENDPOINT:-}
+      AEGISX_AOAI_JUDGE_DEPLOYMENT: ${AEGISX_AOAI_JUDGE_DEPLOYMENT:-}
+      AEGISX_ADMIN_KEY: ${AEGISX_ADMIN_KEY:-}
+      AEGISX_AUTH_MODE: ${AEGISX_AUTH_MODE:-shared}
+      AEGISX_OIDC_ISSUER: ${AEGISX_OIDC_ISSUER:-}
+      AEGISX_OIDC_AUDIENCE: ${AEGISX_OIDC_AUDIENCE:-}
+      AEGISX_OIDC_JWKS_URL: ${AEGISX_OIDC_JWKS_URL:-}
+      AEGISX_MCP_URL: ${AEGISX_MCP_URL:-}
+      AEGISX_MCP_TOKEN: ${AEGISX_MCP_TOKEN:-}
+    ports:
+      - "127.0.0.1:${AEGISX_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+volumes:
+  database:

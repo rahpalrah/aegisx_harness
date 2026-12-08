@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AegisX · Verified workflows</title>
+<style>
+  :root { color-scheme: dark; background: #101520; color: #ecf2ff; font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 880px; margin: auto; padding: 1rem; }
+  a { color: #a7c7ff; }
+  form { display: grid; gap: .75rem; }
+  label { display: grid; gap: .25rem; }
+  input, select, button { font: inherit; padding: .5rem; border: 1px solid #637391; border-radius: .375rem; }
+  button { background: #a7c7ff; color: #101520; }
+  button:disabled { opacity: .6; }
+  .buttons { display: flex; gap: .5rem; flex-wrap: wrap; }
+  :focus-visible { outline: 3px solid #f4cc7a; outline-offset: 3px; }
+  pre { padding: 1rem; background: #182235; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+  <nav aria-label="Resources"><a href="/">Runtime console</a> · <a href="/docs">API reference</a></nav>
+  <h1>Verified workflows</h1>
+  <form>
+    <label>Role
+      <select name="role"><option value="operator">Operator</option><option value="reviewer">Reviewer</option></select>
+    </label>
+    <label>Bearer key <input name="key" type="password" autocomplete="off" required></label>
+    <div class="buttons"><button id="signin" type="button" hidden>Sign in with Microsoft</button></div>
+    <label>Workflow ID <input name="workflow" autocomplete="off"></label>
+    <label>Goal
+      <select name="goal"><option value="inspect">Inspect incident</option><option value="resolve">Resolve incident</option></select>
+    </label>
+    <div class="buttons" id="operator">
+      <button type="submit" value="create">Create sample workflow</button>
+      <button type="submit" value="propose">Propose action</button>
+      <button type="submit" value="context">Read goal context</button>
+      <button type="submit" value="events">Read evidence</button>
+      <button type="submit" value="terminate">Terminate workflow</button>
+    </div>
+    <div class="buttons" id="reviewer" hidden>
+      <button type="submit" value="approve">Approve loaded proposal</button>
+      <button type="submit" value="reject">Reject loaded proposal</button>
+    </div>
+    <div class="buttons"><button type="submit" value="load">Load workflow</button></div>
+  </form>
+  <p role="status" id="status">Ready</p>
+  <pre id="result" aria-label="API response"></pre>
+</main>
+<script type="module" src="/workflows.js"></script>
+</html>

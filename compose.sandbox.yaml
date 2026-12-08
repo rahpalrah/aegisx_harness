@@ -1,0 +1,8 @@
+services:
+  api:
+    environment:
+      AEGISX_AUTH_MODE: shared
+      AEGISX_MCP_URL: http://127.0.0.1:8761/mcp
+      AEGISX_MCP_TOKEN: ""
+    volumes:
+      - ./sandbox:/srv/sandbox:ro
