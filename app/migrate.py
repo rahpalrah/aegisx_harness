@@ -56,7 +56,8 @@ def migrate():
         conn.execute("GRANT UPDATE (last_used_at, revoked_at) ON aegisx.api_keys TO aegisx_runtime")
         conn.execute("GRANT UPDATE (status) ON aegisx.incidents TO aegisx_runtime")
         conn.execute(
-            """GRANT UPDATE (revision, status, incident_status, completed_goals, pending)
+            """GRANT UPDATE (revision, status, incident_status, completed_goals, pending,
+               pending_expires_at)
                ON aegisx.workflows TO aegisx_runtime"""
         )
     print("AegisX schema and runtime grants ready")

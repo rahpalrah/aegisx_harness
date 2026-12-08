@@ -79,3 +79,16 @@ SIMPLE_INTENT = {
     "objective": "Resolve the incident", "allow_resolution": True,
     "goals": [{"id": "resolve", "instruction": "Resolve", "action": "resolve_incident"}],
 }
+
+
+def verify_chain(workflow, events):
+    """Recompute every event hash from the contract hash; return the final head hash."""
+    import hashlib
+
+    previous = workflow["intent_hash"]
+    for event in events:
+        assert event["previous_hash"] == previous, event
+        signed = {field: event[field] for field in ("revision", "previous_hash", "payload")}
+        previous = hashlib.sha256(json.dumps(signed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        assert event["event_hash"] == previous, event
+    return previous

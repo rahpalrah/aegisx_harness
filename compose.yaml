@@ -10,6 +10,7 @@ services:
       - ./db/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
       - ./db/002_workflows.sql:/docker-entrypoint-initdb.d/002_workflows.sql:ro
       - ./db/003_tenancy.sql:/docker-entrypoint-initdb.d/003_tenancy.sql:ro
+      - ./db/004_recovery.sql:/docker-entrypoint-initdb.d/004_recovery.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aegisx", "-d", "aegisx"]
       interval: 2s
@@ -24,6 +25,7 @@ services:
       DATABASE_URL: postgresql://aegisx:local-aegisx@db/aegisx
       AEGISX_API_KEY: ${AEGISX_API_KEY:-}
       AEGISX_REVIEWER_KEY: ${AEGISX_REVIEWER_KEY:-}
+      AEGISX_PENDING_TTL_SECONDS: ${AEGISX_PENDING_TTL_SECONDS:-86400}
       AEGISX_ADMIN_KEY: ${AEGISX_ADMIN_KEY:-}
       AEGISX_AUTH_MODE: ${AEGISX_AUTH_MODE:-shared}
       AEGISX_OIDC_ISSUER: ${AEGISX_OIDC_ISSUER:-}

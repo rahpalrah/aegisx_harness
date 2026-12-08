@@ -23,9 +23,12 @@ class Intent(BaseModel):
     allow_resolution: bool = False
     incident_ref: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     goals: list[Goal] = Field(min_length=1, max_length=16)
+    compensations: list[Literal["reopen_incident"]] = Field(default_factory=list, max_length=1)
 
     @model_validator(mode="after")
     def validate_graph(self):
+        if self.compensations and not any(goal.action == "resolve_incident" for goal in self.goals):
+            raise ValueError("A compensation requires a resolve_incident goal")
         if self.incident_ref is not None and (
             self.allow_resolution or any(goal.action != "read_incident" for goal in self.goals)
         ):
