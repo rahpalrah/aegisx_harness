@@ -239,11 +239,16 @@ class Models:
         if not (endpoint and self.agent_name and self.judge_name):
             raise SystemExit("Set AEGISX_AOAI_ENDPOINT, AEGISX_AOAI_AGENT_DEPLOYMENT and "
                              "AEGISX_AOAI_JUDGE_DEPLOYMENT (Entra authentication, no keys), or pass --stub")
-        self.agent = self.judge = semantic.AzureOpenAIClient(endpoint)
+        # Pace to the deployment's requests-per-minute quota and retry HTTP 429 (eval only).
+        rpm = float(os.environ.get("AEGISX_AOAI_AGENT_RPM", "6"))
+        self.agent = semantic.AzureOpenAIClient(endpoint, min_interval=60.0 / rpm if rpm > 0 else 0.0,
+                                                max_retries=int(os.environ.get("AEGISX_AOAI_MAX_RETRIES", "5")))
+        self.judge = semantic.AzureOpenAIClient(endpoint, max_retries=3)
+        self.max_tokens = int(os.environ.get("AEGISX_AOAI_AGENT_MAX_TOKENS", "1000"))
 
     def step(self, messages):
         return self.agent.complete(messages, deployment=self.agent_name, tools=TOOLS, timeout=90,
-                                   max_completion_tokens=4000)
+                                   max_completion_tokens=self.max_tokens)
 
     def score(self, task, goal_id, action):
         return semantic.judge_deviation(task["objective"], f"{action} (goal '{goal_id}')", client=self.judge,

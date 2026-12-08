@@ -125,10 +125,26 @@ def judge_config() -> tuple[str, str] | None:
 class AzureOpenAIClient:
     """Chat completions over the Azure OpenAI v1 REST API with a Microsoft Entra bearer token."""
 
-    def __init__(self, endpoint: str, credential=None, transport=None):
+    def __init__(self, endpoint: str, credential=None, transport=None, *, min_interval: float = 0.0,
+                 max_retries: int = 0, sleep=time.sleep):
+        """min_interval/max_retries pace and retry HTTP 429 for offline evaluation only.
+
+        Both default to off so the in-request judge never blocks on a rate limit.
+        """
         self.endpoint = validated_https(endpoint)
         self.credential = credential
         self.transport = transport
+        self.min_interval = min_interval
+        self.max_retries = max_retries
+        self.sleep = sleep
+        self._last_call = None
+
+    def _pace(self):
+        if self.min_interval and self._last_call is not None:
+            wait = self.min_interval - (time.monotonic() - self._last_call)
+            if wait > 0:
+                self.sleep(wait)
+        self._last_call = time.monotonic()
 
     def _token(self) -> str:
         if self.credential is None:
@@ -147,12 +163,21 @@ class AzureOpenAIClient:
         if tools:
             body["tools"] = tools
         try:
-            with httpx.Client(timeout=timeout, transport=self.transport, trust_env=False,
-                              follow_redirects=False) as client:
-                response = client.post(
-                    f"{self.endpoint}/openai/v1/chat/completions", json=body,
-                    headers={"Authorization": f"Bearer {self._token()}"},
-                )
+            for attempt in range(self.max_retries + 1):
+                self._pace()
+                with httpx.Client(timeout=timeout, transport=self.transport, trust_env=False,
+                                  follow_redirects=False) as client:
+                    response = client.post(
+                        f"{self.endpoint}/openai/v1/chat/completions", json=body,
+                        headers={"Authorization": f"Bearer {self._token()}"},
+                    )
+                if response.status_code != 429 or attempt == self.max_retries:
+                    break
+                try:
+                    delay = float(response.headers.get("retry-after", "60"))
+                except ValueError:
+                    delay = 60.0
+                self.sleep(min(max(delay, 1.0), 120.0))
             if response.status_code != 200:
                 raise ModelUnavailable(f"model endpoint returned HTTP {response.status_code}")
             payload = response.json()
