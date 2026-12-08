@@ -11,7 +11,7 @@ from app.integrity import Goal, Intent, constraint_failure, dependencies, digest
 from app.anchor import merkle_path, merkle_root
 from app.incident_mcp import ObservationUnavailable, observe_incident
 from app.runtime import Principal, authorize, authorize_reviewer, connect
-from app.semantic import inference_slot, signals
+from app.semantic import inference_slot, judge_config, judge_deviation, signals
 
 router = APIRouter(prefix="/v2/workflows", tags=["Verified workflows"])
 OperatorActor = Annotated[Principal, Depends(authorize)]
@@ -208,19 +208,29 @@ def events(workflow_id: UUID, principal: OperatorActor, after: Annotated[int, Qu
 
 @router.post("/{workflow_id}/semantic-check")
 def semantic_check(workflow_id: UUID, candidate: SemanticCandidate, principal: OperatorActor):
+    """Advisory signals only. They never authorize an action or override a policy denial."""
     with connect() as conn:
         row = load(conn, workflow_id, principal.tenant_id)
-    if os.getenv("AEGISX_SEMANTIC_INFERENCE") != "1":
-        raise HTTPException(503, "Semantic inference is disabled")
-    if not inference_slot.acquire(blocking=False):
-        raise HTTPException(429, "Semantic inference is busy")
+    local = os.getenv("AEGISX_SEMANTIC_INFERENCE") == "1"
     try:
-        return {"contract_hash": row["intent_hash"], "revision": row["revision"],
-                **signals(row["intent"]["objective"], candidate.action_description)}
-    except (ImportError, OSError, RuntimeError, ValueError):
-        raise HTTPException(503, "Semantic model unavailable") from None
-    finally:
-        inference_slot.release()
+        judging = judge_config() is not None
+    except ValueError:
+        raise HTTPException(503, "Judge configuration is invalid") from None
+    if not local and not judging:
+        raise HTTPException(503, "Semantic inference is disabled")
+    result = {"contract_hash": row["intent_hash"], "revision": row["revision"]}
+    if local:
+        if not inference_slot.acquire(blocking=False):
+            raise HTTPException(429, "Semantic inference is busy")
+        try:
+            result.update(signals(row["intent"]["objective"], candidate.action_description))
+        except (ImportError, OSError, RuntimeError, ValueError):
+            raise HTTPException(503, "Semantic model unavailable") from None
+        finally:
+            inference_slot.release()
+    if judging:
+        result["llm_judge"] = judge_deviation(row["intent"]["objective"], candidate.action_description)
+    return result
 
 
 def replay_or_check(conn, row, command, kind, actor):

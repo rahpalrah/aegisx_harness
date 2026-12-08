@@ -41,6 +41,12 @@ jobs:
         run: python3 tests/recovery.py
       - name: Verify evidence anchoring
         run: python3 tests/anchoring.py
+      - name: Unit-test the LLM judge with stubbed clients
+        run: python3 tests/semantic_judge.py
+      - name: Exercise the semantic-check endpoint with a stubbed judge
+        run: docker compose exec -T api python - < tests/semantic_endpoint.py
+      - name: Validate the LLM evaluation harness with scripted fake models
+        run: python3 tests/llm_eval_selftest.py
       - name: Run the fault-injection suite
         run: python3 tests/fault_suite.py --output fault-report.json
       - name: Upload fault report

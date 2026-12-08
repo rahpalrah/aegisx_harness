@@ -26,7 +26,16 @@ param oidcJwksUrl string = ''
 param mcpUrl string = ''
 param mcpTokenSecretUri string = ''
 param enableSemanticInference bool = false
+@description('Azure OpenAI endpoint for the optional independent LLM judge. Leave empty to disable it.')
+param aoaiEndpoint string = ''
+param aoaiJudgeDeployment string = ''
 param browserClientId string = ''
+
+resource runtime 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: last(split(identityId, '/'))
+}
+
+var judgeEnabled = !empty(aoaiEndpoint) && !empty(aoaiJudgeDeployment)
 
 resource api 'Microsoft.App/containerApps@2024-03-01' = {
   name: appName
@@ -134,7 +143,20 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'AEGISX_PENDING_TTL_SECONDS'
               value: string(pendingTtlSeconds)
             }
-          ], authMode == 'shared' ? [
+          ], judgeEnabled ? [
+            {
+              name: 'AEGISX_AOAI_ENDPOINT'
+              value: aoaiEndpoint
+            }
+            {
+              name: 'AEGISX_AOAI_JUDGE_DEPLOYMENT'
+              value: aoaiJudgeDeployment
+            }
+            {
+              name: 'AZURE_CLIENT_ID'
+              value: runtime.properties.clientId
+            }
+          ] : [], authMode == 'shared' ? [
             {
               name: 'AEGISX_API_KEY'
               secretRef: 'api-key'

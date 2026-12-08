@@ -9,6 +9,9 @@ param(
     [Parameter(Mandatory)] [uri] $OidcJwksUrl,
     [uri] $AdminKeySecretUri,
     [ValidateRange(1, 2592000)] [int] $PendingTtlSeconds = 86400,
+    [uri] $AoaiEndpoint,
+    [string] $AoaiJudgeDeployment,
+    [string] $AoaiResourceId,
     [switch] $SkipAnchor,
     [switch] $VerifyAnchor,
     [ValidateRange(1, 146000)] [int] $AnchorRetentionDays = 365,
@@ -66,6 +69,9 @@ if ($AdminKeySecretUri) {
         throw 'Use a dedicated admin key secret in the foundation vault'
     }
 }
+if ($AoaiEndpoint -and ($AoaiEndpoint.Scheme -ne 'https' -or -not $AoaiJudgeDeployment)) {
+    throw 'The judge needs an https Azure OpenAI endpoint and a deployment name'
+}
 $runtimePrincipal = $outputs.identityPrincipalId.value
 $migrationPrincipal = $outputs.migrationIdentityPrincipalId.value
 foreach ($principal in @($runtimePrincipal, $migrationPrincipal)) {
@@ -73,6 +79,7 @@ foreach ($principal in @($runtimePrincipal, $migrationPrincipal)) {
     Grant-ResourceRole $principal 'Key Vault Secrets User' "$vault/secrets/$databaseSecretName"
 }
 Grant-ResourceRole $migrationPrincipal 'Key Vault Secrets User' "$vault/secrets/postgres-bootstrap-password"
+if ($AoaiResourceId) { Grant-ResourceRole $runtimePrincipal 'Cognitive Services OpenAI User' $AoaiResourceId }
 if ($adminSecretName) { Grant-ResourceRole $runtimePrincipal 'Key Vault Secrets User' "$vault/secrets/$adminSecretName" }
 
 $environment = $outputs.environmentId.value
@@ -100,6 +107,8 @@ $base = Invoke-Azure deployment group create --resource-group $ResourceGroup --n
     --template-file (Join-Path $PSScriptRoot 'app.bicep') --parameters @common "appName=$AppName" `
     "identityId=$($outputs.identityId.value)" 'authMode=oidc' "oidcIssuer=$OidcIssuer" `
     "oidcAudience=$OidcAudience" "oidcJwksUrl=$OidcJwksUrl" "pendingTtlSeconds=$PendingTtlSeconds" `
+    "aoaiEndpoint=$(if ($AoaiEndpoint) { $AoaiEndpoint.AbsoluteUri.TrimEnd('/') } else { '' })" `
+    "aoaiJudgeDeployment=$AoaiJudgeDeployment" `
     "adminKeySecretUri=$(if ($AdminKeySecretUri) { $AdminKeySecretUri } else { '' })" `
     "enableSemanticInference=$($EnableSemanticInference.IsPresent.ToString().ToLowerInvariant())" `
     --query properties.outputs.baseUrl.value --output tsv
